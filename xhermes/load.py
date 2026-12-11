@@ -455,6 +455,8 @@ def open_grid(
     coordinates (`R`, `Z`, `psi_poloidal`, `theta_idx`), derived geometry
     variables (`dr`, `dpol`, `hthe`, `dtor`, `dv`), and `.hermes` accessor
     as datasets returned by `open_hermesdataset(..., geometry="toroidal")`.
+    Following xHermes's 2D geometry convention, stripping guard cells sets
+    `MXG = 0` / `MYG = 0` in `metadata`.
 
     Parameters
     ----------
@@ -473,6 +475,13 @@ def open_grid(
     ds : xarray.Dataset
         Grid dataset with xHermes geometry metadata and `.hermes` accessor.
     """
+    if isinstance(mxg, bool) or not isinstance(mxg, (int, np.integer)) or mxg < 0:
+        raise ValueError(f"mxg must be a non-negative integer, got {mxg!r}")
+    mxg = int(mxg)
+
+    # CF encoding attrs handled by netCDF4 on read; keeping them in attrs breaks to_netcdf()
+    cf_encoding_attrs = {"_FillValue", "scale_factor", "add_offset", "missing_value"}
+
     with ncDataset(gridfilepath, "r") as nc:
         data_vars = {}
         for name, var in nc.variables.items():
@@ -482,7 +491,9 @@ def open_grid(
                     val = np.ma.filled(val, np.nan)
                 else:
                     val = np.asarray(val)
-            var_attrs = {k: var.getncattr(k) for k in var.ncattrs()}
+            var_attrs = {
+                k: var.getncattr(k) for k in var.ncattrs() if k not in cf_encoding_attrs
+            }
             data_vars[name] = (var.dimensions, val, var_attrs)
         global_attrs = {k: nc.getncattr(k) for k in nc.ncattrs()}
     ds = xr.Dataset(data_vars, attrs=global_attrs)
@@ -493,21 +504,31 @@ def open_grid(
 
     # Older Hypnotoad grids store closed_wall_R/Z along a dimension named "t"
     if "t" in ds.dims:
-        ds = ds.rename_dims({"t": "closed_wall"})
+        wall_dim = "closed_wall" if "closed_wall" not in ds.dims else "wall_points"
+        ds = ds.rename_dims({"t": wall_dim})
 
     # Avoid collision between a 2D poloidal angle variable "theta" and the "theta" dim
     if "theta" in ds.variables and ds["theta"].dims != ("theta",):
-        ds = ds.rename_vars({"theta": "poloidal_angle"})
+        angle_name = (
+            "poloidal_angle" if "poloidal_angle" not in ds.variables else "theta_2d"
+        )
+        ds = ds.rename_vars({"theta": angle_name})
 
     if "y" in ds.dims:
         ds = ds.rename_dims({"y": "theta"})
 
     # Align coordinate names with xBOUT / open_hermesdataset toroidal geometry
     rename_map = {}
-    if "Rxy" in ds and "R" not in ds:
-        rename_map["Rxy"] = "R"
-    if "Zxy" in ds and "Z" not in ds:
-        rename_map["Zxy"] = "Z"
+    if "Rxy" in ds:
+        if "R" in ds and ds["R"].dims != ("x", "theta"):
+            rename_map["R"] = "R_orig"
+        if "R" not in ds or "R" in rename_map:
+            rename_map["Rxy"] = "R"
+    if "Zxy" in ds:
+        if "Z" in ds and ds["Z"].dims != ("x", "theta"):
+            rename_map["Z"] = "Z_orig"
+        if "Z" not in ds or "Z" in rename_map:
+            rename_map["Zxy"] = "Z"
     if "psixy" in ds and "psi_poloidal" not in ds:
         rename_map["psixy"] = "psi_poloidal"
     if "Rxy_corners" in ds and "Rxy_lower_left_corners" not in ds:
@@ -536,6 +557,9 @@ def open_grid(
     if "psi_poloidal" in ds:
         ds["psi_poloidal"].attrs.setdefault("units", "Wb")
 
+    if 2 * mxg >= ds.sizes["x"]:
+        raise ValueError(f"mxg={mxg} is too large for grid with x size {ds.sizes['x']}")
+
     # Build metadata matching open_hermesdataset / extract_2d_tokamak_geometry
     m = {}
     for param in [
@@ -549,23 +573,14 @@ def open_grid(
         "ny",
         "ny_inner",
     ]:
-        m[param] = int(ds[param].values)
+        m[param] = int(ds[param].item())
 
-    m["MXG"] = int(mxg)
-    m["MYG"] = int(ds["y_boundary_guards"].values) if "y_boundary_guards" in ds else 0
-    m["keep_xboundaries"] = m["MXG"] > 0
-    m["keep_yboundaries"] = m["MYG"] > 0
+    m["MXG"] = mxg
+    m["nxg"] = ds.sizes["x"]
+    m["nyg"] = ds.sizes["theta"]
 
     ds.attrs["metadata"] = m
     m["topology"] = _get_topology(ds)
-
-    if "single-null" in m["topology"]:
-        r_j1 = float(ds["R"].isel(x=0, theta=m["jyseps1_1"] + m["MYG"]))
-        r_j2 = float(ds["R"].isel(x=0, theta=m["jyseps2_2"] + m["MYG"]))
-        if r_j1 < r_j2:
-            m["topology"] = "lower-single-null"
-        elif r_j1 > r_j2:
-            m["topology"] = "upper-single-null"
 
     if "single-null" in m["topology"]:
         m["targets"] = ["inner_lower", "outer_lower"]
@@ -575,8 +590,36 @@ def open_grid(
         raise ValueError(f"Currently unsupported topology: {m['topology']}")
 
     num_targets = len(m["targets"])
-    m["nxg"] = ds.sizes["x"]
-    m["nyg"] = ds.sizes["theta"]
+    if "y_boundary_guards" in ds:
+        m["MYG"] = int(ds["y_boundary_guards"].item())
+    else:
+        extra_y = m["nyg"] - m["ny"]
+        if extra_y >= 0 and extra_y % num_targets == 0:
+            m["MYG"] = extra_y // num_targets
+        else:
+            raise ValueError(
+                f"Cannot infer MYG from nyg={m['nyg']}, ny={m['ny']}, num_targets={num_targets}"
+            )
+
+    expected_nyg = m["ny"] + m["MYG"] * num_targets
+    if m["nyg"] != expected_nyg:
+        raise ValueError(
+            f"Grid theta size ({m['nyg']}) does not match ny + MYG * num_targets "
+            f"({m['ny']} + {m['MYG']} * {num_targets} = {expected_nyg})"
+        )
+
+    if "single-null" in m["topology"]:
+        r_j1 = float(ds["R"].isel(x=0, theta=m["jyseps1_1"] + m["MYG"]))
+        r_j2 = float(ds["R"].isel(x=0, theta=m["jyseps2_2"] + m["MYG"]))
+        if r_j1 < r_j2:
+            m["topology"] = "lower-single-null"
+        elif r_j1 > r_j2:
+            m["topology"] = "upper-single-null"
+        else:
+            raise ValueError("Could not distinguish lower- vs upper-single-null grid")
+
+    m["keep_xboundaries"] = m["MXG"] > 0
+    m["keep_yboundaries"] = m["MYG"] > 0
 
     m["jyseps1_1g"] = m["jyseps1_1"] + m["MYG"]
     m["jyseps1_2g"] = m["jyseps1_2"] + m["MYG"] * (num_targets - 1)
@@ -603,13 +646,10 @@ def open_grid(
         np.broadcast_to(np.arange(m["nyg"])[None, :], (m["nxg"], m["nyg"])).copy(),
     )
 
-    # Derived 2D geometry fields (matching extract_2d_tokamak_geometry)
-    dz = 2 * np.pi
+    # Derived 2D geometry fields using xarray arithmetic (matching extract_2d_tokamak_geometry)
+    dz = ds["dz"] if "dz" in ds else 2 * np.pi
     if "dx" in ds and "R" in ds and "Bpxy" in ds:
-        ds["dr"] = (
-            ["x", "theta"],
-            ds["dx"].values / (ds["R"].values * ds["Bpxy"].values),
-        )
+        ds["dr"] = ds["dx"] / (ds["R"] * ds["Bpxy"])
         ds["dr"].attrs.update({
             "conversion": 1,
             "units": "m",
@@ -618,18 +658,21 @@ def open_grid(
             "source": "xHermes",
         })
 
-    if "J" in ds and "Bpxy" in ds:
-        ds["hthe"] = (["x", "theta"], ds["J"].values * ds["Bpxy"].values)
-        ds["hthe"].attrs.update({
-            "conversion": 1,
-            "units": "m/radian",
-            "standard_name": "h_theta: poloidal arc cell length per radian",
-            "long_name": "h_theta: poloidal arc cell length per radian",
-            "source": "xHermes",
-        })
+    if "hthe" not in ds and "J" in ds and "Bpxy" in ds:
+        ds["hthe"] = ds["J"] * ds["Bpxy"]
+    if "hthe" in ds:
+        ds["hthe"].attrs.setdefault("conversion", 1)
+        ds["hthe"].attrs.setdefault("units", "m/radian")
+        ds["hthe"].attrs.setdefault(
+            "standard_name", "h_theta: poloidal arc cell length per radian"
+        )
+        ds["hthe"].attrs.setdefault(
+            "long_name", "h_theta: poloidal arc cell length per radian"
+        )
+        ds["hthe"].attrs.setdefault("source", "xHermes")
 
     if "dy" in ds and "hthe" in ds:
-        ds["dpol"] = (["x", "theta"], ds["dy"].values * ds["hthe"].values)
+        ds["dpol"] = ds["dy"] * ds["hthe"]
         ds["dpol"].attrs.update({
             "conversion": 1,
             "units": "m",
@@ -639,7 +682,7 @@ def open_grid(
         })
 
     if "g_33" in ds:
-        ds["dtor"] = (["x", "theta"], dz * np.sqrt(ds["g_33"].values))
+        ds["dtor"] = dz * np.sqrt(ds["g_33"])
         ds["dtor"].attrs.update({
             "conversion": 1,
             "units": "m",
@@ -649,10 +692,7 @@ def open_grid(
         })
 
     if "dv" not in ds and "dx" in ds and "dy" in ds and "J" in ds:
-        ds["dv"] = (
-            ["x", "theta"],
-            ds["dx"].values * ds["dy"].values * dz * ds["J"].values,
-        )
+        ds["dv"] = ds["dx"] * ds["dy"] * dz * ds["J"]
         ds["dv"].attrs.update({
             "conversion": 1,
             "units": "m3",
@@ -666,6 +706,7 @@ def open_grid(
     ds.attrs["geometry"] = "toroidal"
     for name in list(ds.data_vars) + list(ds.coords):
         ds[name].attrs["metadata"] = m
+        ds[name].attrs["geometry"] = "toroidal"
 
     remove_x = (not keep_xboundaries) and m["MXG"] > 0
     remove_y = (not keep_yboundaries) and m["MYG"] > 0

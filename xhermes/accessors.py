@@ -1,3 +1,5 @@
+import copy
+
 import numpy as np
 from xarray import register_dataarray_accessor, register_dataset_accessor
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
@@ -309,7 +311,8 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
         Updates `metadata` (`MXG`, `MYG`, `nxg`, `nyg`, `ixseps*g`, `jyseps*g`,
         `ny_innerg`, `keep_xboundaries`, `keep_yboundaries`) and refreshes
-        `theta_idx`, `x_idx`, and `y_idx` if present.
+        `theta_idx`, `x_idx`, and `y_idx` if present. Following xHermes's
+        2D geometry convention, stripped guard axes set `MXG = 0` / `MYG = 0`.
 
         Parameters
         ----------
@@ -327,7 +330,18 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             raise ValueError("At least one of x or y must be True")
 
         ds = self.data.copy()
-        m = dict(ds.metadata)
+        raw_meta = ds.attrs.get("metadata")
+        required_keys = {"MXG", "MYG", "nxg", "nyg", "ixseps1g", "ixseps2g"}
+        if not isinstance(raw_meta, dict) or not required_keys.issubset(raw_meta):
+            raise ValueError(
+                "remove_guards requires a 2D toroidal xHermes dataset with extracted geometry metadata"
+            )
+        if x and "x" not in ds.dims:
+            raise ValueError("Cannot remove X guards: 'x' dimension not in dataset")
+        if y and "theta" not in ds.dims:
+            raise ValueError("Cannot remove Y guards: 'theta' dimension not in dataset")
+
+        m = copy.deepcopy(raw_meta)
 
         if x and y and m["MXG"] == 0 and m["MYG"] == 0:
             raise RuntimeError("X and Y guards already removed")
@@ -336,18 +350,31 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         if y and not x and m["MYG"] == 0:
             raise RuntimeError("Y guards already removed")
 
-        if x and m["MXG"] > 0:
+        # Compute both selectors against the original un-sliced dataset so
+        # selector_poloidal sees consistent metadata and array shapes.
+        x_domain = selector_radial(ds, "domain") if (x and m["MXG"] > 0) else None
+        y_guards = selector_poloidal(ds, "yguards") if (y and m["MYG"] > 0) else None
+
+        if x_domain is not None:
             old_mxg = m["MXG"]
-            x_domain = selector_radial(ds, "domain")
+            old_nxg = m["nxg"]
             ds = ds.isel(x=x_domain)
+            new_nxg = ds.sizes["x"]
             m["MXG"] = 0
             m["keep_xboundaries"] = False
-            m["nxg"] = ds.sizes["x"]
-            m["ixseps1g"] = m["ixseps1g"] - old_mxg
-            m["ixseps2g"] = m["ixseps2g"] - old_mxg
+            m["nxg"] = new_nxg
 
-        if y and m["MYG"] > 0:
-            y_guards = selector_poloidal(ds, "yguards")
+            def _shift_ixseps(ix):
+                if ix <= old_mxg:
+                    return 0
+                if ix >= old_nxg - old_mxg:
+                    return new_nxg
+                return ix - old_mxg
+
+            m["ixseps1g"] = _shift_ixseps(m["ixseps1g"])
+            m["ixseps2g"] = _shift_ixseps(m["ixseps2g"])
+
+        if y_guards is not None:
             y_keep = np.ones(ds.sizes["theta"], dtype=bool)
             y_keep[y_guards] = False
             ds = ds.isel(theta=np.where(y_keep)[0])
@@ -362,22 +389,25 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             if "y_boundary_guards" in ds:
                 ds["y_boundary_guards"] = 0
 
-        if "theta_idx" in ds.coords:
-            ds = ds.assign_coords(theta_idx=("theta", np.arange(m["nyg"])))
-        if "x_idx" in ds:
-            ds["x_idx"] = (
-                ["x", "theta"],
-                np.broadcast_to(
-                    np.arange(m["nxg"])[:, None], (m["nxg"], m["nyg"])
-                ).copy(),
-            )
-        if "y_idx" in ds:
-            ds["y_idx"] = (
-                ["x", "theta"],
-                np.broadcast_to(
-                    np.arange(m["nyg"])[None, :], (m["nxg"], m["nyg"])
-                ).copy(),
-            )
+        if "theta_idx" in ds.coords and "theta" in ds.dims:
+            ds = ds.assign_coords(theta_idx=("theta", np.arange(ds.sizes["theta"])))
+        if "x" in ds.dims and "theta" in ds.dims:
+            nx_cur = ds.sizes["x"]
+            ny_cur = ds.sizes["theta"]
+            if "x_idx" in ds:
+                ds["x_idx"] = (
+                    ["x", "theta"],
+                    np.broadcast_to(
+                        np.arange(nx_cur)[:, None], (nx_cur, ny_cur)
+                    ).copy(),
+                )
+            if "y_idx" in ds:
+                ds["y_idx"] = (
+                    ["x", "theta"],
+                    np.broadcast_to(
+                        np.arange(ny_cur)[None, :], (nx_cur, ny_cur)
+                    ).copy(),
+                )
 
         ds.attrs = dict(ds.attrs)
         ds.attrs["metadata"] = m
@@ -387,7 +417,7 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
 
         return ds
 
-    def check_decomposition(self, nxpe, nprocs):
+    def check_decomposition(self, nxpe, nprocs, mxg=None, myg=None):
         """
         Check whether `nxpe` X partitions and `nprocs` total processors form a
         valid BOUT++ mesh decomposition for this dataset.
@@ -398,15 +428,19 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             Number of X partitions.
         nprocs : int
             Total number of processors.
+        mxg : int, optional
+            Runtime X guard width for multi-rank checks (default: stored `MXG` or 2).
+        myg : int, optional
+            Runtime Y guard width for multi-rank checks (default: stored `MYG` or 2).
 
         Returns
         -------
         (is_valid, message) : (bool, str)
             `is_valid` is True if the decomposition is valid, False otherwise.
         """
-        return _check_decomposition(self.data.metadata, nxpe, nprocs)
+        return _check_decomposition(self.data.metadata, nxpe, nprocs, mxg=mxg, myg=myg)
 
-    def num_processors(self, nxpe, max_procs, verbose=False):
+    def num_processors(self, nxpe, max_procs, verbose=False, mxg=None, myg=None):
         """
         Find all valid processor counts up to `max_procs` for a given `nxpe`.
 
@@ -418,13 +452,24 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             Maximum number of processors to check.
         verbose : bool, optional
             If True, print the check message for each processor count.
+        mxg : int, optional
+            Runtime X guard width for multi-rank checks (default: stored `MXG` or 2).
+        myg : int, optional
+            Runtime Y guard width for multi-rank checks (default: stored `MYG` or 2).
 
         Returns
         -------
         valid_procs : list of int
             Valid processor counts.
         """
-        return _num_processors(self.data.metadata, nxpe, max_procs, verbose=verbose)
+        return _num_processors(
+            self.data.metadata,
+            nxpe,
+            max_procs,
+            verbose=verbose,
+            mxg=mxg,
+            myg=myg,
+        )
 
 
 @register_dataarray_accessor("hermes")
@@ -440,14 +485,19 @@ class HermesDataArrayAccessor(BoutDataArrayAccessor):
         """
         Set guard cell values to np.nan
         """
-
-        # Clear radial guards
-        xguards = selector_radial(self.data, "xguards")
         ds = self.data.copy()
-        ds[{"x": xguards, "theta": slice(None)}] = np.nan
+        has_x = self.data.metadata["MXG"] > 0
+        has_y = self.data.metadata["MYG"] > 0
+        if (has_x or has_y) and np.issubdtype(ds.dtype, np.integer):
+            ds = ds.astype(float)
+
+        # Clear radial guards if they exist
+        if has_x:
+            xguards = selector_radial(self.data, "xguards")
+            ds[{"x": xguards, "theta": slice(None)}] = np.nan
 
         # Clear target guards if they exist
-        if self.data.metadata["MYG"] > 0:
+        if has_y:
             yguards = selector_poloidal(self.data, "yguards")
             ds[{"x": slice(None), "theta": yguards}] = np.nan
 

@@ -47,7 +47,7 @@ def guard_replace_1d(da):
     return da
 
 
-def _check_decomposition(metadata, nxpe, nprocs):
+def _check_decomposition(metadata, nxpe, nprocs, mxg=None, myg=None):
     """
     Check if a given processor count and X partition count form a valid
     BOUT++ mesh decomposition for the grid described by `metadata`.
@@ -56,11 +56,17 @@ def _check_decomposition(metadata, nxpe, nprocs):
     ----------
     metadata : dict
         Dataset or grid metadata containing `nx`, `ny`, `MXG`, `MYG`,
-        `jyseps*`, and `ny_inner`.
+        `jyseps*`, and (for double-null) `ny_inner`.
     nxpe : int
-        Number of X partitions.
+        Number of X partitions (must be >= 1).
     nprocs : int
-        Total number of processors.
+        Total number of processors (must be >= 1).
+    mxg : int, optional
+        BOUT++ runtime X guard width to enforce when `nxpe > 1`. Defaults to
+        `metadata["MXG"]` if positive, otherwise 2.
+    myg : int, optional
+        BOUT++ runtime Y guard width to enforce when `nype > 1`. Defaults to
+        `metadata["MYG"]` if positive, otherwise 2.
 
     Returns
     -------
@@ -69,20 +75,33 @@ def _check_decomposition(metadata, nxpe, nprocs):
 
     Adapted from https://github.com/boutproject/ips-bout/blob/main/ipsbout/bout_worker.py#L89
     """
+    if isinstance(nxpe, bool) or nxpe < 1:
+        raise ValueError(f"nxpe must be a positive integer, got {nxpe!r}")
+    if isinstance(nprocs, bool) or nprocs < 1:
+        raise ValueError(f"nprocs must be a positive integer, got {nprocs!r}")
+
     m = metadata
     nx = m["nx"]
     ny = m["ny"]
-    MXG = m["MXG"]
-    MYG = m["MYG"]
+    stored_mxg = m["MXG"]
+    stored_myg = m["MYG"]
     jyseps1_1 = m["jyseps1_1"]
     jyseps2_1 = m["jyseps2_1"]
     jyseps1_2 = m["jyseps1_2"]
     jyseps2_2 = m["jyseps2_2"]
-    ny_inner = m["ny_inner"]
 
-    # Use nxg when present so this still works after guard removal (MXG == 0).
+    # Effective BOUT++ MPI guard widths: stripped/noguards datasets store
+    # MXG=0/MYG=0, but BOUT++ still requires >= 2 guard cells at runtime.
+    eff_mxg = (stored_mxg if stored_mxg > 0 else 2) if mxg is None else int(mxg)
+    eff_myg = (stored_myg if stored_myg > 0 else 2) if myg is None else int(myg)
+
+    # Use nxg when present so MX stays accurate after guard removal (MXG == 0).
     nxg = m.get("nxg", nx)
-    MX = nxg - 2 * MXG  # Number of domain points in X
+    MX = nxg - 2 * stored_mxg  # Number of domain points in X
+    if MX <= 0:
+        return (False, f"X domain cell count (MX={MX}) must be positive")
+    if ny <= 0:
+        return (False, f"Y domain cell count (ny={ny}) must be positive")
 
     # Check inputs.
     # This follows BOUT++ BoutMesh
@@ -106,7 +125,13 @@ def _check_decomposition(metadata, nxpe, nprocs):
     if MX % nxpe != 0:
         return (
             False,
-            f"X domain cell count (nx - 2*MXG={MX}) must divide equally among number of X partitions (NXPE={nxpe})",
+            f"X domain cell count (MX={MX}) must divide equally among number of X partitions (NXPE={nxpe})",
+        )
+    num_local_x_points = MX // nxpe
+    if num_local_x_points < eff_mxg and nxpe != 1:
+        return (
+            False,
+            f"X cells per core ({num_local_x_points}) must be at least the number of X guards (MXG={eff_mxg}) when more than one X partition used (NXPE={nxpe})> 1",
         )
     nype = nprocs // nxpe
     if ny % nype != 0:
@@ -118,10 +143,10 @@ def _check_decomposition(metadata, nxpe, nprocs):
 
     # These checks are from
     # https://github.com/boutproject/BOUT-dev/blob/master/src/mesh/impls/bout/boutmesh.cxx#L165
-    if num_local_y_points < MYG and nype != 1:
+    if num_local_y_points < eff_myg and nype != 1:
         return (
             False,
-            f"Y cells per core ({num_local_y_points}) must be at least the number of Y guards (MYG={MYG}) when more than one Y partition used (NYPE={nype})> 1",
+            f"Y cells per core ({num_local_y_points}) must be at least the number of Y guards (MYG={eff_myg}) when more than one Y partition used (NYPE={nype})> 1",
         )
     if (jyseps1_1 + 1) % num_local_y_points != 0:
         return (
@@ -130,6 +155,7 @@ def _check_decomposition(metadata, nxpe, nprocs):
         )
     if jyseps2_1 != jyseps1_2:
         # Double null
+        ny_inner = m["ny_inner"]
         if (jyseps2_1 - jyseps1_1) % num_local_y_points != 0:
             return (
                 False,
@@ -165,13 +191,17 @@ def _check_decomposition(metadata, nxpe, nprocs):
     return (True, "Valid decomposition")
 
 
-def _num_processors(metadata, nxpe, max_procs, verbose=False):
+def _num_processors(metadata, nxpe, max_procs, verbose=False, mxg=None, myg=None):
     """
     Find all valid processor counts up to `max_procs` for a given `nxpe`.
     """
+    if isinstance(nxpe, bool) or nxpe < 1:
+        raise ValueError(f"nxpe must be a positive integer, got {nxpe!r}")
+    if isinstance(max_procs, bool) or max_procs < 1:
+        raise ValueError(f"max_procs must be a positive integer, got {max_procs!r}")
     valid_procs = []
     for i in range(1, max_procs + 1):
-        result = _check_decomposition(metadata, nxpe, i)
+        result = _check_decomposition(metadata, nxpe, i, mxg=mxg, myg=myg)
         if verbose:
             print(f"Checking {i} cores:   {result[1]}")
         if result[0]:

@@ -56,14 +56,17 @@ def selector_poloidal(ds, name=None, return_available=False):
         index["targets"] = np.r_[index["inner_target"], index["outer_target"]]
 
         # R is called Rxy in the grid..
-        if "Rxy" in ds.keys():
+        coord_source = (
+            ds.coords if hasattr(ds, "coords") and not hasattr(ds, "data_vars") else ds
+        )
+        if "Rxy" in coord_source.keys():
             suffix = "xy"
-        elif "R" in ds.keys():
+        elif "R" in coord_source.keys():
             suffix = ""
         else:
             raise Exception("RZ coordinates not found in dataset")
 
-        R_sep = ds[f"R{suffix}"][ixseps1g, :]
+        R_sep = coord_source[f"R{suffix}"][ixseps1g, :]
         R_diff = np.diff(R_sep)
 
         # Single null midplane found by R gradient sign change
