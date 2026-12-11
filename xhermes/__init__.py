@@ -1,6 +1,7 @@
 __all__ = [
     "open_hermesdataset",
     "open",
+    "open_grid",
     "HypnotoadGrid",
     "HermesDatasetAccessor",
     "HermesDataArrayAccessor",
@@ -13,7 +14,7 @@ __all__ = [
     "plot_rz_grid",
 ]
 from .accessors import HermesDataArrayAccessor, HermesDatasetAccessor
-from .load import HypnotoadGrid, open, open_hermesdataset
+from .load import HypnotoadGrid, open, open_grid, open_hermesdataset
 from .plotting import plot_grid, plot_selection
 from .selectors import (
     selector_2d,

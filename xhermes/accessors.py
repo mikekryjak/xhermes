@@ -3,6 +3,7 @@ from xarray import register_dataarray_accessor, register_dataset_accessor
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
 
 from .selectors import _select_region, selector_poloidal, selector_radial
+from .utils import _check_decomposition, _num_processors
 
 
 @register_dataset_accessor("hermes")
@@ -301,6 +302,129 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         })
 
         return ds
+
+    def remove_guards(self, x=True, y=True):
+        """
+        Return a copy of the dataset with radial and/or poloidal guard cells removed.
+
+        Updates `metadata` (`MXG`, `MYG`, `nxg`, `nyg`, `ixseps*g`, `jyseps*g`,
+        `ny_innerg`, `keep_xboundaries`, `keep_yboundaries`) and refreshes
+        `theta_idx`, `x_idx`, and `y_idx` if present.
+
+        Parameters
+        ----------
+        x : bool, optional
+            If True (default), remove radial guard cells when present.
+        y : bool, optional
+            If True (default), remove poloidal (target) guard cells when present.
+
+        Returns
+        -------
+        xarray.Dataset
+            Dataset with the requested guard cells removed.
+        """
+        if not x and not y:
+            raise ValueError("At least one of x or y must be True")
+
+        ds = self.data.copy()
+        m = dict(ds.metadata)
+
+        if x and y and m["MXG"] == 0 and m["MYG"] == 0:
+            raise RuntimeError("X and Y guards already removed")
+        if x and not y and m["MXG"] == 0:
+            raise RuntimeError("X guards already removed")
+        if y and not x and m["MYG"] == 0:
+            raise RuntimeError("Y guards already removed")
+
+        if x and m["MXG"] > 0:
+            old_mxg = m["MXG"]
+            x_domain = selector_radial(ds, "domain")
+            ds = ds.isel(x=x_domain)
+            m["MXG"] = 0
+            m["keep_xboundaries"] = False
+            m["nxg"] = ds.sizes["x"]
+            m["ixseps1g"] = m["ixseps1g"] - old_mxg
+            m["ixseps2g"] = m["ixseps2g"] - old_mxg
+
+        if y and m["MYG"] > 0:
+            y_guards = selector_poloidal(ds, "yguards")
+            y_keep = np.ones(ds.sizes["theta"], dtype=bool)
+            y_keep[y_guards] = False
+            ds = ds.isel(theta=np.where(y_keep)[0])
+            m["MYG"] = 0
+            m["keep_yboundaries"] = False
+            m["nyg"] = ds.sizes["theta"]
+            m["jyseps1_1g"] = m["jyseps1_1"]
+            m["jyseps1_2g"] = m["jyseps1_2"]
+            m["jyseps2_1g"] = m["jyseps2_1"]
+            m["jyseps2_2g"] = m["jyseps2_2"]
+            m["ny_innerg"] = m["ny_inner"]
+            if "y_boundary_guards" in ds:
+                ds["y_boundary_guards"] = 0
+
+        if "theta_idx" in ds.coords:
+            ds = ds.assign_coords(theta_idx=("theta", np.arange(m["nyg"])))
+        if "x_idx" in ds:
+            ds["x_idx"] = (
+                ["x", "theta"],
+                np.broadcast_to(
+                    np.arange(m["nxg"])[:, None], (m["nxg"], m["nyg"])
+                ).copy(),
+            )
+        if "y_idx" in ds:
+            ds["y_idx"] = (
+                ["x", "theta"],
+                np.broadcast_to(
+                    np.arange(m["nyg"])[None, :], (m["nxg"], m["nyg"])
+                ).copy(),
+            )
+
+        ds.attrs = dict(ds.attrs)
+        ds.attrs["metadata"] = m
+        for name in list(ds.data_vars) + list(ds.coords):
+            ds[name].attrs = dict(ds[name].attrs)
+            ds[name].attrs["metadata"] = m
+
+        return ds
+
+    def check_decomposition(self, nxpe, nprocs):
+        """
+        Check whether `nxpe` X partitions and `nprocs` total processors form a
+        valid BOUT++ mesh decomposition for this dataset.
+
+        Parameters
+        ----------
+        nxpe : int
+            Number of X partitions.
+        nprocs : int
+            Total number of processors.
+
+        Returns
+        -------
+        (is_valid, message) : (bool, str)
+            `is_valid` is True if the decomposition is valid, False otherwise.
+        """
+        return _check_decomposition(self.data.metadata, nxpe, nprocs)
+
+    def num_processors(self, nxpe, max_procs, verbose=False):
+        """
+        Find all valid processor counts up to `max_procs` for a given `nxpe`.
+
+        Parameters
+        ----------
+        nxpe : int
+            Number of X partitions.
+        max_procs : int
+            Maximum number of processors to check.
+        verbose : bool, optional
+            If True, print the check message for each processor count.
+
+        Returns
+        -------
+        valid_procs : list of int
+            Valid processor counts.
+        """
+        return _num_processors(self.data.metadata, nxpe, max_procs, verbose=verbose)
 
 
 @register_dataarray_accessor("hermes")

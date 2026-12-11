@@ -1,12 +1,15 @@
 import os
+import re
+import warnings
 
 import numpy as np
-import re
+import xarray as xr
 from netCDF4 import Dataset as ncDataset
 from xbout import open_boutdataset
 from xbout.region import _get_topology
 
 from xhermes.selectors import selector_2d, selector_poloidal, selector_radial
+from xhermes.utils import _check_decomposition, _num_processors
 
 
 def open_hermesdataset(
@@ -438,16 +441,259 @@ def open(
     )
 
 
+def open_grid(
+    gridfilepath,
+    keep_xboundaries=True,
+    keep_yboundaries=True,
+    mxg=2,
+):
+    """
+    Open a Hypnotoad grid file as an xarray Dataset with xHermes 2D tokamak
+    geometry and metadata.
+
+    The returned Dataset uses the same dimension names (`x`, `theta`),
+    coordinates (`R`, `Z`, `psi_poloidal`, `theta_idx`), derived geometry
+    variables (`dr`, `dpol`, `hthe`, `dtor`, `dv`), and `.hermes` accessor
+    as datasets returned by `open_hermesdataset(..., geometry="toroidal")`.
+
+    Parameters
+    ----------
+    gridfilepath : str or path-like
+        Path to the Hypnotoad grid NetCDF file.
+    keep_xboundaries : bool, optional
+        If True (default), keep radial guard cells. If False, drop them.
+    keep_yboundaries : bool, optional
+        If True (default), keep poloidal (target) guard cells when present in
+        the grid file. If False, drop them.
+    mxg : int, optional
+        Number of radial guard cells stored in the grid file (default 2).
+
+    Returns
+    -------
+    ds : xarray.Dataset
+        Grid dataset with xHermes geometry metadata and `.hermes` accessor.
+    """
+    with ncDataset(gridfilepath, "r") as nc:
+        data_vars = {}
+        for name, var in nc.variables.items():
+            val = var[:]
+            if isinstance(val, np.ma.MaskedArray):
+                if np.issubdtype(val.dtype, np.floating):
+                    val = np.ma.filled(val, np.nan)
+                else:
+                    val = np.asarray(val)
+            var_attrs = {k: var.getncattr(k) for k in var.ncattrs()}
+            data_vars[name] = (var.dimensions, val, var_attrs)
+        global_attrs = {k: nc.getncattr(k) for k in nc.ncattrs()}
+    ds = xr.Dataset(data_vars, attrs=global_attrs)
+
+    # Squeeze trivial toroidal dimension if present (e.g. grid source arrays)
+    if "z" in ds.dims and ds.sizes["z"] == 1:
+        ds = ds.squeeze("z", drop=True)
+
+    # Older Hypnotoad grids store closed_wall_R/Z along a dimension named "t"
+    if "t" in ds.dims:
+        ds = ds.rename_dims({"t": "closed_wall"})
+
+    # Avoid collision between a 2D poloidal angle variable "theta" and the "theta" dim
+    if "theta" in ds.variables and ds["theta"].dims != ("theta",):
+        ds = ds.rename_vars({"theta": "poloidal_angle"})
+
+    if "y" in ds.dims:
+        ds = ds.rename_dims({"y": "theta"})
+
+    # Align coordinate names with xBOUT / open_hermesdataset toroidal geometry
+    rename_map = {}
+    if "Rxy" in ds and "R" not in ds:
+        rename_map["Rxy"] = "R"
+    if "Zxy" in ds and "Z" not in ds:
+        rename_map["Zxy"] = "Z"
+    if "psixy" in ds and "psi_poloidal" not in ds:
+        rename_map["psixy"] = "psi_poloidal"
+    if "Rxy_corners" in ds and "Rxy_lower_left_corners" not in ds:
+        rename_map["Rxy_corners"] = "Rxy_lower_left_corners"
+    if "Zxy_corners" in ds and "Zxy_lower_left_corners" not in ds:
+        rename_map["Zxy_corners"] = "Zxy_lower_left_corners"
+    if rename_map:
+        ds = ds.rename_vars(rename_map)
+
+    coord_candidates = [
+        "R",
+        "Z",
+        "psi_poloidal",
+        "Rxy_lower_left_corners",
+        "Rxy_lower_right_corners",
+        "Rxy_upper_left_corners",
+        "Rxy_upper_right_corners",
+        "Zxy_lower_left_corners",
+        "Zxy_lower_right_corners",
+        "Zxy_upper_left_corners",
+        "Zxy_upper_right_corners",
+    ]
+    coords_to_set = [name for name in coord_candidates if name in ds]
+    if coords_to_set:
+        ds = ds.set_coords(coords_to_set)
+    if "psi_poloidal" in ds:
+        ds["psi_poloidal"].attrs.setdefault("units", "Wb")
+
+    # Build metadata matching open_hermesdataset / extract_2d_tokamak_geometry
+    m = {}
+    for param in [
+        "ixseps1",
+        "ixseps2",
+        "jyseps1_1",
+        "jyseps2_1",
+        "jyseps1_2",
+        "jyseps2_2",
+        "nx",
+        "ny",
+        "ny_inner",
+    ]:
+        m[param] = int(ds[param].values)
+
+    m["MXG"] = int(mxg)
+    m["MYG"] = int(ds["y_boundary_guards"].values) if "y_boundary_guards" in ds else 0
+    m["keep_xboundaries"] = m["MXG"] > 0
+    m["keep_yboundaries"] = m["MYG"] > 0
+
+    ds.attrs["metadata"] = m
+    m["topology"] = _get_topology(ds)
+
+    if "single-null" in m["topology"]:
+        r_j1 = float(ds["R"].isel(x=0, theta=m["jyseps1_1"] + m["MYG"]))
+        r_j2 = float(ds["R"].isel(x=0, theta=m["jyseps2_2"] + m["MYG"]))
+        if r_j1 < r_j2:
+            m["topology"] = "lower-single-null"
+        elif r_j1 > r_j2:
+            m["topology"] = "upper-single-null"
+
+    if "single-null" in m["topology"]:
+        m["targets"] = ["inner_lower", "outer_lower"]
+    elif "double-null" in m["topology"]:
+        m["targets"] = ["inner_lower", "outer_lower", "inner_upper", "outer_upper"]
+    else:
+        raise ValueError(f"Currently unsupported topology: {m['topology']}")
+
+    num_targets = len(m["targets"])
+    m["nxg"] = ds.sizes["x"]
+    m["nyg"] = ds.sizes["theta"]
+
+    m["jyseps1_1g"] = m["jyseps1_1"] + m["MYG"]
+    m["jyseps1_2g"] = m["jyseps1_2"] + m["MYG"] * (num_targets - 1)
+    m["jyseps2_1g"] = m["jyseps2_1"] + m["MYG"]
+    m["jyseps2_2g"] = m["jyseps2_2"] + m["MYG"] * (num_targets - 1)
+    m["ny_innerg"] = m["ny_inner"] + m["MYG"] * (num_targets - 1)
+
+    m["ixseps1g"] = m["ixseps1"]
+    m["ixseps2g"] = m["ixseps2"]
+
+    m["bout_xdim"] = "x"
+    m["bout_ydim"] = "theta"
+    m["dimensions"] = 2
+    m["geometry_extracted"] = True
+
+    # Index coordinates and arrays matching extract_2d_tokamak_geometry
+    ds = ds.assign_coords(theta_idx=("theta", np.arange(m["nyg"])))
+    ds["x_idx"] = (
+        ["x", "theta"],
+        np.broadcast_to(np.arange(m["nxg"])[:, None], (m["nxg"], m["nyg"])).copy(),
+    )
+    ds["y_idx"] = (
+        ["x", "theta"],
+        np.broadcast_to(np.arange(m["nyg"])[None, :], (m["nxg"], m["nyg"])).copy(),
+    )
+
+    # Derived 2D geometry fields (matching extract_2d_tokamak_geometry)
+    dz = 2 * np.pi
+    if "dx" in ds and "R" in ds and "Bpxy" in ds:
+        ds["dr"] = (
+            ["x", "theta"],
+            ds["dx"].values / (ds["R"].values * ds["Bpxy"].values),
+        )
+        ds["dr"].attrs.update({
+            "conversion": 1,
+            "units": "m",
+            "standard_name": "radial cell length",
+            "long_name": "Length of cell in the radial direction",
+            "source": "xHermes",
+        })
+
+    if "J" in ds and "Bpxy" in ds:
+        ds["hthe"] = (["x", "theta"], ds["J"].values * ds["Bpxy"].values)
+        ds["hthe"].attrs.update({
+            "conversion": 1,
+            "units": "m/radian",
+            "standard_name": "h_theta: poloidal arc cell length per radian",
+            "long_name": "h_theta: poloidal arc cell length per radian",
+            "source": "xHermes",
+        })
+
+    if "dy" in ds and "hthe" in ds:
+        ds["dpol"] = (["x", "theta"], ds["dy"].values * ds["hthe"].values)
+        ds["dpol"].attrs.update({
+            "conversion": 1,
+            "units": "m",
+            "standard_name": "Poloidal cell length",
+            "long_name": "Poloidal cell length",
+            "source": "xHermes",
+        })
+
+    if "g_33" in ds:
+        ds["dtor"] = (["x", "theta"], dz * np.sqrt(ds["g_33"].values))
+        ds["dtor"].attrs.update({
+            "conversion": 1,
+            "units": "m",
+            "standard_name": "Toroidal cell length",
+            "long_name": "Toroidal cell length",
+            "source": "xHermes",
+        })
+
+    if "dv" not in ds and "dx" in ds and "dy" in ds and "J" in ds:
+        ds["dv"] = (
+            ["x", "theta"],
+            ds["dx"].values * ds["dy"].values * dz * ds["J"].values,
+        )
+        ds["dv"].attrs.update({
+            "conversion": 1,
+            "units": "m3",
+            "standard_name": "cell volume",
+            "long_name": "Cell volume",
+            "source": "xHermes",
+        })
+
+    # Propagate metadata and geometry attrs onto the Dataset and all variables
+    ds.attrs["metadata"] = m
+    ds.attrs["geometry"] = "toroidal"
+    for name in list(ds.data_vars) + list(ds.coords):
+        ds[name].attrs["metadata"] = m
+
+    remove_x = (not keep_xboundaries) and m["MXG"] > 0
+    remove_y = (not keep_yboundaries) and m["MYG"] > 0
+    if remove_x or remove_y:
+        ds = ds.hermes.remove_guards(x=remove_x, y=remove_y)
+
+    return ds
+
+
 class HypnotoadGrid:
     def __init__(self, gridfilepath):
         """
-        Load a Hypnotoad grid file
+        Load a Hypnotoad grid file.
+
+        .. deprecated::
+            Use :func:`xhermes.open_grid` instead, which returns an xarray Dataset.
 
         Parameters
         ----------
         gridfilepath : str
             Path to the Hypnotoad grid file (netCDF)
         """
+        warnings.warn(
+            "HypnotoadGrid is deprecated and will be removed in a future release. "
+            "Use xhermes.open_grid() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
         self._data = dict()
         with ncDataset(gridfilepath, "r") as ds:
@@ -682,16 +928,7 @@ class HypnotoadGrid:
         valid_procs : list of int
             List of valid processor counts
         """
-        valid_procs = []
-        for i in range(1, max_procs + 1):
-            result = self.check_decomposition(nxpe, i)
-
-            if verbose:
-                print(f"Checking {i} cores:   {result[1]}")
-            if result[0]:
-                valid_procs.append(i)
-
-        return valid_procs
+        return _num_processors(self.metadata, nxpe, max_procs, verbose=verbose)
 
     def check_decomposition(self, nxpe, nprocs):
         """
@@ -715,96 +952,4 @@ class HypnotoadGrid:
 
         Adapted from https://github.com/boutproject/ips-bout/blob/main/ipsbout/bout_worker.py#L89
         """
-
-        m = self.metadata
-        nx = m["nx"]
-        ny = m["ny"]
-        MXG = m["MXG"]
-        MYG = m["MYG"]
-        jyseps1_1 = m["jyseps1_1"]
-        jyseps2_1 = m["jyseps2_1"]
-        jyseps1_2 = m["jyseps1_2"]
-        jyseps2_2 = m["jyseps2_2"]
-        ny_inner = m["ny_inner"]
-
-        MX = nx - 2 * MXG  # Number of points in X on each processor
-
-        # Check inputs.
-        # This follows BOUT++ BoutMesh
-        # https://github.com/boutproject/BOUT-dev/blob/master/src/mesh/impls/bout/boutmesh.cxx#L115
-        if jyseps1_1 < -1:
-            jyseps1_1 = -1
-        if jyseps2_1 < jyseps1_1:
-            jyseps2_1 = jyseps1_1 + 1
-        if jyseps1_2 < jyseps2_1:
-            jyseps1_2 = jyseps2_1
-        if jyseps2_2 >= ny:
-            jyseps2_2 = ny - 1
-        if jyseps2_2 < jyseps1_2:
-            jyseps2_2 = jyseps1_2
-
-        if nprocs % nxpe != 0:
-            return (
-                False,
-                f"X partition count (NXPE={nxpe}) must be a factor of number of cores (nprocs={nprocs})",
-            )
-        if MX % nxpe != 0:
-            return (
-                False,
-                f"X domain cell count (nx - 2*MXG={MX}) must divide equally among number of X partitions (NXPE={nxpe})",
-            )
-        nype = nprocs // nxpe
-        if ny % nype != 0:
-            return (
-                False,
-                f"Y domain cell count (ny={ny}) must divide equally among Y partitions (NYPE={nype})",
-            )  # Y mesh must divide equally among NYPE processors
-        num_local_y_points = ny // nype  # Number of points in Y on each processor
-
-        # These checks are from
-        # https://github.com/boutproject/BOUT-dev/blob/master/src/mesh/impls/bout/boutmesh.cxx#L165
-        if num_local_y_points < MYG and nype != 1:
-            return (
-                False,
-                f"Y cells per core ({num_local_y_points}) must be at least the number of Y guards (MYG={MYG}) when more than one Y partition used (NYPE={nype})> 1",
-            )
-        if (jyseps1_1 + 1) % num_local_y_points != 0:
-            return (
-                False,
-                f"Inner or inner lower target region poloidal cell count ({jyseps1_1 + 1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-            )
-        if jyseps2_1 != jyseps1_2:
-            # Double null
-            if (jyseps2_1 - jyseps1_1) % num_local_y_points != 0:
-                return (
-                    False,
-                    f"Inner SOL region poloidal cell count ({jyseps2_1 - jyseps1_1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-                )
-            if (jyseps2_2 - jyseps1_2) % num_local_y_points != 0:
-                return (
-                    False,
-                    f"Outer SOL region poloidal cell count ({jyseps2_2 - jyseps1_2}) must fit an integer number of cells on each processor ({num_local_y_points})",
-                )
-            if (ny_inner - jyseps2_1 - 1) % num_local_y_points != 0:
-                return (
-                    False,
-                    f"Inner upper target region poloidal cell count ({ny_inner - jyseps2_1 - 1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-                )
-            if (jyseps1_2 - ny_inner + 1) % num_local_y_points != 0:
-                return (
-                    False,
-                    f"Outer upper target region poloidal cell count ({jyseps1_2 - ny_inner + 1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-                )
-        else:
-            # Single null
-            if (jyseps2_2 - jyseps1_1) % num_local_y_points != 0:
-                return (
-                    False,
-                    f"SOL region poloidal cell count ({jyseps2_2 - jyseps1_1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-                )
-        if (ny - jyseps2_2 - 1) % num_local_y_points != 0:
-            return (
-                False,
-                f"Outer or outer lower divertor region poloidal cell count ({ny - jyseps2_2 - 1}) must fit an integer number of cells on each processor ({num_local_y_points})",
-            )
-        return (True, "Valid decomposition")
+        return _check_decomposition(self.metadata, nxpe, nprocs)
