@@ -74,6 +74,12 @@ def selector_poloidal(ds, name=None, return_available=False):
             index["inner_upper_midplane"] = int(peaks[1]) + 1
             index["outer_lower_midplane"] = int(peaks[2])
             index["outer_upper_midplane"] = int(peaks[2]) - 1
+            index["inner_midplane"] = slice(
+                index["inner_lower_midplane"], index["inner_upper_midplane"] + 1
+            )
+            index["outer_midplane"] = slice(
+                index["outer_upper_midplane"], index["outer_lower_midplane"] + 1
+            )
 
             # SOL starting in cell before midplane so that you can interpolate to exact midplane
             index["inner_sol_extra"] = slice(MYG, index["inner_upper_midplane"] + 1)
@@ -113,6 +119,12 @@ def selector_poloidal(ds, name=None, return_available=False):
             index["inner_upper_midplane"] = int(peaks[2])
             index["outer_lower_midplane"] = int(peaks[1]) + 1
             index["outer_upper_midplane"] = int(peaks[1])
+            index["inner_midplane"] = slice(
+                index["inner_lower_midplane"], index["inner_upper_midplane"] + 1
+            )
+            index["outer_midplane"] = slice(
+                index["outer_upper_midplane"], index["outer_lower_midplane"] + 1
+            )
 
             # SOL starting in cell before midplane so that you can interpolate to exact midplane
             index["inner_sol_extra"] = slice(index["inner_lower_midplane"], nyg - MYG)
@@ -177,6 +189,12 @@ def selector_poloidal(ds, name=None, return_available=False):
         index["inner_upper_midplane"] = int((j2_1g - j1_1g) / 2) + j1_1g + 1
         index["outer_upper_midplane"] = int((j2_2g - j1_2g) / 2) + j1_2g
         index["outer_lower_midplane"] = int((j2_2g - j1_2g) / 2) + j1_2g + 1
+        index["inner_midplane"] = slice(
+            index["inner_lower_midplane"], index["inner_upper_midplane"] + 1
+        )
+        index["outer_midplane"] = slice(
+            index["outer_upper_midplane"], index["outer_lower_midplane"] + 1
+        )
 
         ## SOL
 
@@ -368,6 +386,7 @@ def selector_radial(ds, radial_region=None, return_available=False):
         "sol_guards": slice(m["ixseps1g"], m["nxg"]),
         "core": slice(m["MXG"], m["ixseps1g"]),
         "core_guards": slice(0, m["ixseps1g"]),
+        "separatrix": slice(m["ixseps1g"] - 1, m["ixseps1g"] + 1),
     }
 
     index["pfr"] = index["core"]
