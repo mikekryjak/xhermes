@@ -226,7 +226,7 @@ def evaluate_mask_expression(
     include_guards: bool = False,
     prefix: str = DEFAULT_PREFIX,
 ) -> np.ndarray:
-    """Evaluate a safe boolean mask expression using &, |, ^, -, ~, and parentheses."""
+    """Evaluate a safe boolean mask expression using ``&``, ``|``, ``^``, ``-``, ``~``, and parentheses."""
     tree = ast.parse(expression, mode="eval")
     domain_mask = domain_cell_mask(grid)
 
