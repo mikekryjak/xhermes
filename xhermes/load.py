@@ -517,7 +517,16 @@ def open_grid(
     if "y" in ds.dims:
         ds = ds.rename_dims({"y": "theta"})
 
-    # Align coordinate names with xBOUT / open_hermesdataset toroidal geometry
+    # Align coordinate names with xBOUT / open_hermesdataset toroidal geometry.
+    # Rename colliding 1D equilibrium dimensions ("R", "Z") before rename_vars.
+    dim_rename = {}
+    if "Rxy" in ds and "R" in ds.dims:
+        dim_rename["R"] = "R_orig"
+    if "Zxy" in ds and "Z" in ds.dims:
+        dim_rename["Z"] = "Z_orig"
+    if dim_rename:
+        ds = ds.rename_dims(dim_rename)
+
     rename_map = {}
     if "Rxy" in ds:
         if "R" in ds and ds["R"].dims != ("x", "theta"):
@@ -949,7 +958,7 @@ class HypnotoadGrid:
 
         return new
 
-    def num_processors(self, nxpe, max_procs, verbose=False):
+    def num_processors(self, nxpe, max_procs, verbose=False, mxg=None, myg=None):
         """
         Finds all valid processor counts for a given number of X partitions (nxpe)
         up to a maximum number of processors (max_procs) using the function
@@ -963,15 +972,21 @@ class HypnotoadGrid:
             Maximum number of processors to check
         verbose : bool
             If True, prints out valid processor counts found
+        mxg : int, optional
+            Runtime X guard width for multi-rank checks (default: stored `MXG` or 2)
+        myg : int, optional
+            Runtime Y guard width for multi-rank checks (default: stored `MYG` or 2)
 
         Returns
         -------
         valid_procs : list of int
             List of valid processor counts
         """
-        return _num_processors(self.metadata, nxpe, max_procs, verbose=verbose)
+        return _num_processors(
+            self.metadata, nxpe, max_procs, verbose=verbose, mxg=mxg, myg=myg
+        )
 
-    def check_decomposition(self, nxpe, nprocs):
+    def check_decomposition(self, nxpe, nprocs, mxg=None, myg=None):
         """
         Checks if a given number of processors will work with the grid given
         a number of X partitions (nxpe).
@@ -982,6 +997,10 @@ class HypnotoadGrid:
             Number of X partitions
         nprocs : int
             Total number of processors
+        mxg : int, optional
+            Runtime X guard width for multi-rank checks (default: stored `MXG` or 2)
+        myg : int, optional
+            Runtime Y guard width for multi-rank checks (default: stored `MYG` or 2)
 
         Returns
         -------
@@ -993,4 +1012,4 @@ class HypnotoadGrid:
 
         Adapted from https://github.com/boutproject/ips-bout/blob/main/ipsbout/bout_worker.py#L89
         """
-        return _check_decomposition(self.metadata, nxpe, nprocs)
+        return _check_decomposition(self.metadata, nxpe, nprocs, mxg=mxg, myg=myg)

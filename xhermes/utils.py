@@ -1,3 +1,4 @@
+import numpy as np
 import xarray
 
 
@@ -47,6 +48,17 @@ def guard_replace_1d(da):
     return da
 
 
+def _validate_int(value, name, minimum):
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or int(value) < minimum
+    ):
+        kind = "positive" if minimum == 1 else "non-negative"
+        raise ValueError(f"{name} must be a {kind} integer, got {value!r}")
+    return int(value)
+
+
 def _check_decomposition(metadata, nxpe, nprocs, mxg=None, myg=None):
     """
     Check if a given processor count and X partition count form a valid
@@ -75,10 +87,8 @@ def _check_decomposition(metadata, nxpe, nprocs, mxg=None, myg=None):
 
     Adapted from https://github.com/boutproject/ips-bout/blob/main/ipsbout/bout_worker.py#L89
     """
-    if isinstance(nxpe, bool) or nxpe < 1:
-        raise ValueError(f"nxpe must be a positive integer, got {nxpe!r}")
-    if isinstance(nprocs, bool) or nprocs < 1:
-        raise ValueError(f"nprocs must be a positive integer, got {nprocs!r}")
+    nxpe = _validate_int(nxpe, "nxpe", minimum=1)
+    nprocs = _validate_int(nprocs, "nprocs", minimum=1)
 
     m = metadata
     nx = m["nx"]
@@ -92,8 +102,16 @@ def _check_decomposition(metadata, nxpe, nprocs, mxg=None, myg=None):
 
     # Effective BOUT++ MPI guard widths: stripped/noguards datasets store
     # MXG=0/MYG=0, but BOUT++ still requires >= 2 guard cells at runtime.
-    eff_mxg = (stored_mxg if stored_mxg > 0 else 2) if mxg is None else int(mxg)
-    eff_myg = (stored_myg if stored_myg > 0 else 2) if myg is None else int(myg)
+    eff_mxg = (
+        (stored_mxg if stored_mxg > 0 else 2)
+        if mxg is None
+        else _validate_int(mxg, "mxg", minimum=0)
+    )
+    eff_myg = (
+        (stored_myg if stored_myg > 0 else 2)
+        if myg is None
+        else _validate_int(myg, "myg", minimum=0)
+    )
 
     # Use nxg when present so MX stays accurate after guard removal (MXG == 0).
     nxg = m.get("nxg", nx)
@@ -195,10 +213,12 @@ def _num_processors(metadata, nxpe, max_procs, verbose=False, mxg=None, myg=None
     """
     Find all valid processor counts up to `max_procs` for a given `nxpe`.
     """
-    if isinstance(nxpe, bool) or nxpe < 1:
-        raise ValueError(f"nxpe must be a positive integer, got {nxpe!r}")
-    if isinstance(max_procs, bool) or max_procs < 1:
-        raise ValueError(f"max_procs must be a positive integer, got {max_procs!r}")
+    nxpe = _validate_int(nxpe, "nxpe", minimum=1)
+    max_procs = _validate_int(max_procs, "max_procs", minimum=1)
+    if mxg is not None:
+        mxg = _validate_int(mxg, "mxg", minimum=0)
+    if myg is not None:
+        myg = _validate_int(myg, "myg", minimum=0)
     valid_procs = []
     for i in range(1, max_procs + 1):
         result = _check_decomposition(metadata, nxpe, i, mxg=mxg, myg=myg)

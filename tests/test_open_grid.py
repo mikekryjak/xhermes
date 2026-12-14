@@ -99,6 +99,17 @@ def test_open_grid_dataset_and_geometry(example_grid_dir, open_grids):
         assert ds.sizes["theta"] == ds.metadata["nyg"]
         assert "R" in ds.coords and "Z" in ds.coords and "psi_poloidal" in ds.coords
         assert "theta_idx" in ds.coords
+        for corner in [
+            "Rxy_lower_left_corners",
+            "Rxy_lower_right_corners",
+            "Rxy_upper_left_corners",
+            "Rxy_upper_right_corners",
+            "Zxy_lower_left_corners",
+            "Zxy_lower_right_corners",
+            "Zxy_upper_left_corners",
+            "Zxy_upper_right_corners",
+        ]:
+            assert corner in ds.coords
         for var in ["dr", "hthe", "dpol", "dtor", "dv", "x_idx", "y_idx"]:
             assert var in ds
 
@@ -113,7 +124,11 @@ def test_open_grid_dataset_and_geometry(example_grid_dir, open_grids):
         npt.assert_array_equal(ds["poloidal_angle"].values, legacy["theta"])
         npt.assert_array_equal(ds["hthe"].values, legacy["hthe"])
 
-        # Independent physical volume and toroidal-length identities
+        # Explicit dr/dpol plus independent physical volume and toroidal-length identities
+        npt.assert_allclose(
+            ds["dr"].values, ds["dx"].values / (ds["R"].values * ds["Bpxy"].values)
+        )
+        npt.assert_allclose(ds["dpol"].values, ds["dy"].values * ds["hthe"].values)
         npt.assert_allclose(ds["dtor"].values, 2 * np.pi * ds["R"].values, rtol=1e-6)
         npt.assert_allclose(
             ds["dv"].values,
@@ -295,10 +310,55 @@ def test_clear_guards_all_states(example_grid_dir, open_grids):
             if not has_x and not has_y:
                 assert not np.any(np.isnan(cleared.values))
 
-        # Integer DataArray (x_idx) safely converts to float with NaNs in guards
+        # Integer DataArray (x_idx) converts to float when guards exist, stays int when guard-free
         x_idx_cleared = open_grids[name]["x_idx"].hermes.clear_guards()
         assert np.issubdtype(x_idx_cleared.dtype, np.floating)
-        assert np.all(np.isnan(x_idx_cleared.isel(x=0).values))
+        xg = xhermes.selector_radial(open_grids[name], "xguards")
+        yg = xhermes.selector_poloidal(open_grids[name], "yguards")
+        xdom = xhermes.selector_radial(open_grids[name], "domain")
+        pol_sol = xhermes.selector_poloidal(open_grids[name], "sol")
+        assert np.all(np.isnan(x_idx_cleared.isel(x=xg).values))
+        assert np.all(np.isnan(x_idx_cleared.isel(theta=yg).values))
+        npt.assert_array_equal(
+            x_idx_cleared.isel(x=xdom, theta=pol_sol).values,
+            open_grids[name]["x_idx"].isel(x=xdom, theta=pol_sol).values,
+        )
+
+        # Guard-free integer DataArray keeps integer dtype
+        no_guard_ds = open_grids[f"{name}_removeguards"]
+        assert np.issubdtype(
+            no_guard_ds["x_idx"].hermes.clear_guards().dtype, np.integer
+        )
+
+        # Boolean DataArray promotes guards to NaN rather than True
+        mask_da = open_grids[name]["Bxy"] > 0
+        mask_da.attrs = dict(open_grids[name]["Bxy"].attrs)
+        mask_cleared = mask_da.hermes.clear_guards()
+        assert np.issubdtype(mask_cleared.dtype, np.floating)
+        assert np.all(np.isnan(mask_cleared.isel(x=xg).values))
+        assert np.all(np.isnan(mask_cleared.isel(theta=yg).values))
+        assert np.all(mask_cleared.isel(x=xdom, theta=pol_sol).values == 1.0)
+
+        # 1D x-only and 1D theta-only DataArrays (including single-null!)
+        da_x_only = open_grids[name]["Bxy"].isel(theta=0)
+        cl_x = da_x_only.hermes.clear_guards()
+        assert np.all(np.isnan(cl_x.isel(x=xg).values))
+        npt.assert_array_equal(cl_x.isel(x=xdom).values, da_x_only.isel(x=xdom).values)
+
+        da_y_only = open_grids[name]["Bxy"].isel(x=5)
+        cl_y = da_y_only.hermes.clear_guards()
+        assert np.all(np.isnan(cl_y.isel(theta=yg).values))
+        npt.assert_array_equal(
+            cl_y.isel(theta=pol_sol).values, da_y_only.isel(theta=pol_sol).values
+        )
+
+        # 1D theta_idx without R coordinate also clears yguards cleanly on SN & DN
+        tidx_cleared = open_grids[name]["theta_idx"].hermes.clear_guards()
+        assert np.all(np.isnan(tidx_cleared.isel(theta=yg).values))
+        npt.assert_array_equal(
+            tidx_cleared.isel(theta=pol_sol).values,
+            open_grids[name]["theta_idx"].isel(theta=pol_sol).values,
+        )
 
 
 def test_open_grid_remove_guards_and_single_axis(example_grid_dir, open_grids):
@@ -391,13 +451,23 @@ def test_open_grid_remove_guards_and_single_axis(example_grid_dir, open_grids):
     with pytest.raises(ValueError):
         open_grids["cdn"].hermes.remove_guards(x=False, y=False)
 
-    # Opening a noguards file with keep_yboundaries=False succeeds cleanly
+    # Opening a noguards file with keep_yboundaries=False succeeds cleanly, and
+    # partial-axis default remove_guards() strips remaining X guards cleanly
     ng = xhermes.open_grid(
         example_grid_dir / GRID_FILENAMES["cdn_noguards"], keep_yboundaries=False
     )
     assert ng.metadata["MYG"] == 0 and ng.metadata["MXG"] == 2
+    ng_stripped = ng.hermes.remove_guards()
+    assert ng_stripped.metadata["MXG"] == 0 and ng_stripped.metadata["MYG"] == 0
+    assert ng_stripped.sizes["x"] == ng.sizes["x"] - 4
 
-    # Non-toroidal dataset raises ValueError, and 1D-sliced x preserves missing theta
+    # Rebuilt index variables and y_boundary_guards retain attrs["geometry"]
+    cdn_stripped = open_grids["cdn"].hermes.remove_guards()
+    for var_name in ["theta_idx", "x_idx", "y_idx", "y_boundary_guards"]:
+        assert cdn_stripped[var_name].attrs["geometry"] == "toroidal"
+        assert cdn_stripped[var_name].metadata == cdn_stripped.metadata
+
+    # Non-toroidal dataset and dim/size mismatches raise ValueError
     plain = xr.Dataset({"a": ("pos", [1.0, 2.0])})
     with pytest.raises(ValueError, match="2D toroidal"):
         plain.hermes.remove_guards()
@@ -406,6 +476,14 @@ def test_open_grid_remove_guards_and_single_axis(example_grid_dir, open_grids):
     theta0_nox = theta0.hermes.remove_guards(x=True, y=False)
     assert "theta" not in theta0_nox.dims
     assert theta0_nox.sizes["x"] == open_grids["cdn"].sizes["x"] - 4
+    with pytest.raises(ValueError, match="theta"):
+        theta0.hermes.remove_guards()
+    with pytest.raises(ValueError, match="'x'"):
+        open_grids["cdn"].isel(x=0).hermes.remove_guards()
+    with pytest.raises(ValueError, match="nxg"):
+        open_grids["cdn"].isel(x=slice(0, 6)).hermes.remove_guards(x=True, y=False)
+    with pytest.raises(ValueError, match="nyg"):
+        open_grids["cdn"].isel(theta=slice(0, 10)).hermes.remove_guards(x=False, y=True)
 
 
 def test_remove_guards_narrow_sol_single_null_and_sentinels(open_grids):
@@ -438,29 +516,37 @@ def test_remove_guards_narrow_sol_single_null_and_sentinels(open_grids):
 
 
 def test_remove_guards_with_time_dim_and_dask(open_grids):
-    cdn = open_grids["cdn"]
-    t_vals = np.array([0.0, 1.0, 2.0])
-    field_3d = xr.DataArray(
-        np.stack([cdn["Bxy"].values * (i + 1) for i in range(3)], axis=0),
-        dims=("t", "x", "theta"),
-    )
-    ds_t = cdn.copy()
-    ds_t = ds_t.assign_coords(t=("t", t_vals))
-    ds_t["Te"] = field_3d
-    ds_t["wtime"] = ("t", np.array([10.0, 20.0, 30.0]))
+    for name in ["cdn", "lsn"]:
+        grid = open_grids[name]
+        t_vals = np.array([0.0, 1.0, 2.0])
+        field_3d = xr.DataArray(
+            np.stack([grid["Bxy"].values * (i + 1) for i in range(3)], axis=0),
+            dims=("t", "x", "theta"),
+            attrs=dict(grid["Bxy"].attrs),
+        )
+        ds_t = grid.copy()
+        ds_t = ds_t.assign_coords(t=("t", t_vals))
+        ds_t["Te"] = field_3d
+        ds_t["wtime"] = ("t", np.array([10.0, 20.0, 30.0]))
 
-    eager = ds_t.hermes.remove_guards()
-    assert eager.sizes["t"] == 3
-    assert eager["Te"].dims == ("t", "x", "theta")
-    assert eager["Te"].shape == (3, cdn.sizes["x"] - 4, cdn.metadata["ny"])
-    npt.assert_array_equal(eager["wtime"].values, [10.0, 20.0, 30.0])
+        eager = ds_t.hermes.remove_guards()
+        assert eager.sizes["t"] == 3
+        assert eager["Te"].dims == ("t", "x", "theta")
+        assert eager["Te"].shape == (3, grid.sizes["x"] - 4, grid.metadata["ny"])
+        npt.assert_array_equal(eager["wtime"].values, [10.0, 20.0, 30.0])
 
-    # Dask-backed dataset preserves laziness and matches eager values
-    ds_chunked = ds_t.chunk({"t": 1, "x": 5})
-    lazy = ds_chunked.hermes.remove_guards()
-    assert hasattr(lazy["Te"].data, "dask")
-    npt.assert_array_equal(lazy["Te"].compute().values, eager["Te"].values)
-    npt.assert_array_equal(lazy["R"].compute().values, eager["R"].values)
+        # Dask-backed dataset preserves laziness for both remove_guards and clear_guards
+        ds_chunked = ds_t.chunk({"t": 1, "x": 5, "theta": 10})
+        lazy = ds_chunked.hermes.remove_guards()
+        assert hasattr(lazy["Te"].data, "dask")
+        npt.assert_array_equal(lazy["Te"].compute().values, eager["Te"].values)
+        npt.assert_array_equal(lazy["R"].compute().values, eager["R"].values)
+
+        eager_cleared = ds_t["Te"].hermes.clear_guards()
+        lazy_cleared = ds_chunked["Te"].hermes.clear_guards()
+        assert hasattr(lazy_cleared.data, "dask")
+        assert lazy_cleared.metadata == ds_t["Te"].metadata
+        npt.assert_array_equal(lazy_cleared.compute().values, eager_cleared.values)
 
 
 def test_open_grid_decomposition_comprehensive(open_grids):
@@ -479,9 +565,20 @@ def test_open_grid_decomposition_comprehensive(open_grids):
     assert open_grids["lsn"].hermes.num_processors(1, 24) == [4, 8]
     assert open_grids["lsn_removeguards"].hermes.num_processors(1, 24) == [4, 8]
 
-    # Explicit myg=0 override allows 1 y-cell per rank
+    # Explicit mxg=0 / myg=0 overrides work on both check_decomposition and num_processors
     ok_myg0, _ = open_grids["cdn_removeguards"].hermes.check_decomposition(1, 24, myg=0)
     assert ok_myg0 is True
+    assert 24 in open_grids["cdn_removeguards"].hermes.num_processors(1, 24, myg=0)
+    ok_mxg0, _ = open_grids["cdn"].hermes.check_decomposition(6, 36, mxg=0)
+    assert ok_mxg0 is True
+    assert 36 in open_grids["cdn"].hermes.num_processors(6, 36, mxg=0)
+
+    # Non-2 stored MXG/MYG are respected (MXG=1, MYG=1 allows 1 cell/rank)
+    meta_g1 = dict(open_grids["cdn"].metadata, MXG=1, MYG=1, nxg=8)
+    assert xhermes.utils._check_decomposition(meta_g1, 6, 144)[0] is True
+    # Fallback when nxg is absent uses nx
+    meta_nonxg = {k: v for k, v in open_grids["cdn"].metadata.items() if k != "nxg"}
+    assert xhermes.utils._check_decomposition(meta_nonxg, 2, 12)[0] is True
 
     # nxpe > 1 tests (exercises MX = nxg - 2*MXG and MXSUB >= MXG)
     # cdn has MX = 6: nxpe=2 (MXSUB=3>=2) and nxpe=3 (MXSUB=2>=2) valid;
@@ -493,24 +590,78 @@ def test_open_grid_decomposition_comprehensive(open_grids):
         ok_xsub, msg_xsub = ds.hermes.check_decomposition(6, 36)
         assert ok_xsub is False and "X cells per core" in msg_xsub
 
-    # Failure branches
+    # Core failure branches with message checks
     cdn = open_grids["cdn"]
-    assert cdn.hermes.check_decomposition(2, 5)[0] is False  # nprocs % nxpe != 0
-    assert cdn.hermes.check_decomposition(4, 8)[0] is False  # MX % nxpe != 0
-    assert cdn.hermes.check_decomposition(1, 5)[0] is False  # ny % nype != 0
-    assert cdn.hermes.check_decomposition(1, 24)[0] is False  # num_local_y_points < MYG
-    assert (
-        cdn.hermes.check_decomposition(1, 3)[0] is False
-    )  # poloidal region divisibility
+    ok, msg = cdn.hermes.check_decomposition(2, 5)
+    assert ok is False and "must be a factor" in msg
+    ok, msg = cdn.hermes.check_decomposition(4, 8)
+    assert ok is False and "MX=6" in msg
+    ok, msg = cdn.hermes.check_decomposition(1, 5)
+    assert ok is False and "Y domain cell count" in msg
+    ok, msg = cdn.hermes.check_decomposition(1, 24)
+    assert ok is False and "Y cells per core" in msg
+    ok, msg = cdn.hermes.check_decomposition(1, 3)
+    assert ok is False and "Inner or inner lower target" in msg
 
-    # Invalid non-positive / bool arguments raise ValueError
-    for bad in [0, -1, True]:
+    # Asymmetric synthetic metadata exercising every remaining poloidal region branch
+    base_dn = dict(
+        nx=10,
+        ny=24,
+        MXG=2,
+        MYG=2,
+        jyseps1_1=3,
+        jyseps2_1=7,
+        ny_inner=12,
+        jyseps1_2=15,
+        jyseps2_2=19,
+    )
+    # 1. DN inner SOL fails (jyseps2_1 - jyseps1_1 = 3, not divisible by 4)
+    dn_inner_sol = dict(base_dn, jyseps2_1=6, ny_inner=11)
+    ok, msg = xhermes.utils._check_decomposition(dn_inner_sol, 1, 6)
+    assert ok is False and "Inner SOL region" in msg
+    # 2. DN outer SOL fails (jyseps2_2 - jyseps1_2 = 5, not divisible by 4)
+    dn_outer_sol = dict(base_dn, jyseps2_2=20)
+    ok, msg = xhermes.utils._check_decomposition(dn_outer_sol, 1, 6)
+    assert ok is False and "Outer SOL region" in msg
+    # 3. DN inner upper target fails (ny_inner - jyseps2_1 - 1 = 3, not divisible by 4)
+    dn_iu = dict(base_dn, ny_inner=11)
+    ok, msg = xhermes.utils._check_decomposition(dn_iu, 1, 6)
+    assert ok is False and "Inner upper target" in msg
+    # 4. DN outer upper target fails (jyseps1_2 - ny_inner + 1 = 5, not divisible by 4)
+    dn_ou = dict(base_dn, jyseps1_2=16, jyseps2_2=20)
+    ok, msg = xhermes.utils._check_decomposition(dn_ou, 1, 6)
+    assert ok is False and "Outer upper target" in msg
+    # 5. SN SOL fails (jyseps2_2 - jyseps1_1 = 9, not divisible by 4)
+    sn_sol = dict(
+        nx=10, ny=16, MXG=2, MYG=2, jyseps1_1=3, jyseps2_1=8, jyseps1_2=8, jyseps2_2=12
+    )
+    ok, msg = xhermes.utils._check_decomposition(sn_sol, 1, 4)
+    assert ok is False and "SOL region poloidal cell count" in msg
+    # Non-positive domain sizes
+    ok, msg = xhermes.utils._check_decomposition(dict(base_dn, nx=4, nxg=4), 1, 6)
+    assert ok is False and "MX=0" in msg
+    ok, msg = xhermes.utils._check_decomposition(dict(base_dn, ny=0), 1, 6)
+    assert ok is False and "ny=0" in msg
+
+    # Invalid non-positive / bool / float arguments raise ValueError
+    for bad in [0, -1, True, np.bool_(True), 1.5]:
         with pytest.raises(ValueError):
             cdn.hermes.check_decomposition(bad, 6)
         with pytest.raises(ValueError):
             cdn.hermes.check_decomposition(1, bad)
         with pytest.raises(ValueError):
             cdn.hermes.num_processors(bad, 12)
+        with pytest.raises(ValueError):
+            cdn.hermes.num_processors(1, bad)
+    for bad_g in [-1, True, np.bool_(False), 1.5]:
+        with pytest.raises(ValueError):
+            cdn.hermes.check_decomposition(1, 6, mxg=bad_g)
+        with pytest.raises(ValueError):
+            cdn.hermes.check_decomposition(1, 6, myg=bad_g)
+        with pytest.raises(ValueError):
+            cdn.hermes.num_processors(1, 12, mxg=bad_g)
+        with pytest.raises(ValueError):
+            cdn.hermes.num_processors(1, 12, myg=bad_g)
 
     # Single-null metadata dict without ny_inner still works
     sn_meta = {k: v for k, v in open_grids["lsn"].metadata.items() if k != "ny_inner"}
@@ -535,6 +686,7 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
             xhermes.open_grid(lsn_path, mxg=bad_mxg)
 
     # Synthetic NetCDF grid: no corners, wall dim "t", size-1 "z", missing y_boundary_guards,
+    # missing hthe (derived fallback), explicit dz=pi, colliding 1D R(R)/Z(Z) dim+var,
     # masked float array with _FillValue, global/var attrs, and NetCDF round-trip
     dst = tmp_path / "lsn_edge.grd.nc"
     with ncDataset(lsn_path, "r") as nc_in, ncDataset(dst, "w") as nc_out:
@@ -543,8 +695,10 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
             out_dim = "t" if dim_name == "closed_wall" else dim_name
             nc_out.createDimension(out_dim, len(dim))
         nc_out.createDimension("z", 1)
+        nc_out.createDimension("R", 3)
+        nc_out.createDimension("Z", 3)
         for name, var in nc_in.variables.items():
-            if "corner" in name or name == "y_boundary_guards":
+            if "corner" in name or name in {"y_boundary_guards", "hthe"}:
                 continue
             if not (
                 isinstance(var.dtype, np.dtype) and np.issubdtype(var.dtype, np.number)
@@ -553,6 +707,12 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
             dims = tuple("t" if d == "closed_wall" else d for d in var.dimensions)
             out_var = nc_out.createVariable(name, var.datatype, dims)
             out_var[:] = var[:]
+        r1d = nc_out.createVariable("R", "f8", ("R",))
+        r1d[:] = [1.0, 2.0, 3.0]
+        z1d = nc_out.createVariable("Z", "f8", ("Z",))
+        z1d[:] = [-1.0, 0.0, 1.0]
+        dz_var = nc_out.createVariable("dz", "f8", ())
+        dz_var[...] = np.pi
         dummy = nc_out.createVariable("dummy_src", "f8", ("x", "y", "z"))
         dummy.setncattr("custom_attr", "kept")
         dummy[:] = np.ones((len(nc_in.dimensions["x"]), len(nc_in.dimensions["y"]), 1))
@@ -570,6 +730,13 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
     assert "t" not in ds.dims
     assert "z" not in ds.dims
     assert "closed_wall" in ds.dims
+    assert "R_orig" in ds and "Z_orig" in ds
+    assert ds["R"].dims == ("x", "theta") and ds["Z"].dims == ("x", "theta")
+    npt.assert_allclose(ds["hthe"].values, ds["J"].values * ds["Bpxy"].values)
+    npt.assert_allclose(ds["dtor"].values, np.pi * np.sqrt(ds["g_33"].values))
+    npt.assert_allclose(
+        ds["dv"].values, ds["dx"].values * ds["dy"].values * np.pi * ds["J"].values
+    )
     assert ds["dummy_src"].dims == ("x", "theta")
     assert ds["dummy_src"].attrs["custom_attr"] == "kept"
     assert ds.attrs["grid_note"] == "synthetic-test"
@@ -580,7 +747,7 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
     assert ds["masked_field"].values[1, 1] == 1.0
     assert "_FillValue" not in ds["masked_field"].attrs
 
-    # Round-trip write to NetCDF works cleanly once non-NetCDF dict metadata is stripped
+    # Round-trip write & reopen verifies masked_field NaN and finite values survive
     roundtrip = tmp_path / "roundtrip.nc"
     ds_out = ds.drop_vars(["x_idx", "y_idx"]).copy()
     ds_out.attrs.pop("metadata", None)
@@ -589,7 +756,41 @@ def test_open_grid_mxg_and_netcdf_edge_cases(example_grid_dir, tmp_path):
             k: v for k, v in ds_out[name].attrs.items() if k != "metadata"
         }
     ds_out.to_netcdf(roundtrip)
-    assert roundtrip.exists()
+    with ncDataset(roundtrip, "r") as rt_nc:
+        rt_vals = np.asarray(rt_nc.variables["masked_field"][:])
+        assert np.isnan(rt_vals[0, 0])
+        assert rt_vals[1, 1] == 1.0
+
+    # Missing y_boundary_guards on noguards file infers MYG == 0
+    lsn_ng_path = example_grid_dir / "example_lsn_noguards.grd.nc"
+    dst_ng = tmp_path / "lsn_ng_noybg.grd.nc"
+    with ncDataset(lsn_ng_path, "r") as nc_in, ncDataset(dst_ng, "w") as nc_out:
+        for dim_name, dim in nc_in.dimensions.items():
+            nc_out.createDimension(dim_name, len(dim))
+        for name, var in nc_in.variables.items():
+            if name == "y_boundary_guards" or not (
+                isinstance(var.dtype, np.dtype) and np.issubdtype(var.dtype, np.number)
+            ):
+                continue
+            out_var = nc_out.createVariable(name, var.datatype, var.dimensions)
+            out_var[:] = var[:]
+    ds_ng = xhermes.open_grid(dst_ng)
+    assert ds_ng.metadata["MYG"] == 0 and ds_ng.metadata["keep_yboundaries"] is False
+
+    # Uninferable MYG (extra_y not divisible by num_targets) raises ValueError
+    dst_odd = tmp_path / "lsn_odd_ny.grd.nc"
+    with ncDataset(lsn_ng_path, "r") as nc_in, ncDataset(dst_odd, "w") as nc_out:
+        for dim_name, dim in nc_in.dimensions.items():
+            nc_out.createDimension(dim_name, len(dim))
+        for name, var in nc_in.variables.items():
+            if name == "y_boundary_guards" or not (
+                isinstance(var.dtype, np.dtype) and np.issubdtype(var.dtype, np.number)
+            ):
+                continue
+            out_var = nc_out.createVariable(name, var.datatype, var.dimensions)
+            out_var[:] = int(var[:]) - 1 if name == "ny" else var[:]
+    with pytest.raises(ValueError, match="Cannot infer MYG"):
+        xhermes.open_grid(dst_odd)
 
     # Mismatched y_boundary_guards raises ValueError
     bad_y = tmp_path / "lsn_bad_yguards.grd.nc"
@@ -652,5 +853,7 @@ def test_hypnotoad_grid_deprecation_and_compat(example_grid_dir):
         stripped.remove_guards()
     assert g.check_decomposition(1, 6)[0] is True
     assert g.check_decomposition(1, 5)[0] is False
+    assert g.check_decomposition(6, 36, mxg=0)[0] is True
     assert g.num_processors(2, 24) == [12, 24]
     assert stripped.num_processors(2, 24) == [12, 24]
+    assert 24 in stripped.num_processors(1, 24, myg=0)

@@ -35,6 +35,22 @@ def selector_poloidal(ds, name=None, return_available=False):
 
     index = {}
 
+    # Fast path for yguards: does not depend on 2D R coordinates, so it also
+    # works on 1D poloidal DataArrays on single-null grids.
+    if not return_available and name == "yguards":
+        if MYG > 0:
+            if "single-null" in topology:
+                return np.r_[slice(None, MYG), slice(nyg - MYG, nyg)]
+            return np.r_[
+                slice(None, MYG),
+                slice(ny_innerg - MYG * 2, ny_innerg - MYG),
+                slice(ny_innerg - MYG, ny_innerg),
+                slice(nyg - MYG, nyg),
+            ]
+        raise ValueError(
+            "Unknown poloidal selection yguards: MYG is 0 (no Y guards in dataset)"
+        )
+
     if "single-null" in topology:
         index["core"] = slice(j1_1g + 1, j2_2g + 1)
 
@@ -66,7 +82,11 @@ def selector_poloidal(ds, name=None, return_available=False):
         else:
             raise Exception("RZ coordinates not found in dataset")
 
-        R_sep = coord_source[f"R{suffix}"][ixseps1g, :]
+        R_var = coord_source[f"R{suffix}"]
+        if hasattr(R_var, "dims") and "x" in R_var.dims:
+            R_sep = R_var.isel(x=ixseps1g)
+        else:
+            R_sep = R_var[ixseps1g, :]
         R_diff = np.diff(R_sep)
 
         # Single null midplane found by R gradient sign change

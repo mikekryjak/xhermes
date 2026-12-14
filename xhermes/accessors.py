@@ -1,6 +1,7 @@
 import copy
 
 import numpy as np
+import xarray as xr
 from xarray import register_dataarray_accessor, register_dataset_accessor
 from xbout import BoutDataArrayAccessor, BoutDatasetAccessor
 
@@ -350,6 +351,17 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
         if y and not x and m["MYG"] == 0:
             raise RuntimeError("Y guards already removed")
 
+        if x and m["MXG"] > 0 and ds.sizes["x"] != m["nxg"]:
+            raise ValueError(
+                f"Cannot remove X guards: dataset x size ({ds.sizes['x']}) "
+                f"does not match metadata nxg ({m['nxg']})"
+            )
+        if y and m["MYG"] > 0 and ds.sizes["theta"] != m["nyg"]:
+            raise ValueError(
+                f"Cannot remove Y guards: dataset theta size ({ds.sizes['theta']}) "
+                f"does not match metadata nyg ({m['nyg']})"
+            )
+
         # Compute both selectors against the original un-sliced dataset so
         # selector_poloidal sees consistent metadata and array shapes.
         x_domain = selector_radial(ds, "domain") if (x and m["MXG"] > 0) else None
@@ -387,26 +399,34 @@ class HermesDatasetAccessor(BoutDatasetAccessor):
             m["jyseps2_2g"] = m["jyseps2_2"]
             m["ny_innerg"] = m["ny_inner"]
             if "y_boundary_guards" in ds:
-                ds["y_boundary_guards"] = 0
+                ybg_attrs = dict(ds["y_boundary_guards"].attrs)
+                ds["y_boundary_guards"] = xr.DataArray(0, attrs=ybg_attrs)
 
         if "theta_idx" in ds.coords and "theta" in ds.dims:
-            ds = ds.assign_coords(theta_idx=("theta", np.arange(ds.sizes["theta"])))
+            theta_idx_attrs = dict(ds["theta_idx"].attrs)
+            ds = ds.assign_coords(
+                theta_idx=("theta", np.arange(ds.sizes["theta"]), theta_idx_attrs)
+            )
         if "x" in ds.dims and "theta" in ds.dims:
             nx_cur = ds.sizes["x"]
             ny_cur = ds.sizes["theta"]
             if "x_idx" in ds:
+                x_idx_attrs = dict(ds["x_idx"].attrs)
                 ds["x_idx"] = (
                     ["x", "theta"],
                     np.broadcast_to(
                         np.arange(nx_cur)[:, None], (nx_cur, ny_cur)
                     ).copy(),
+                    x_idx_attrs,
                 )
             if "y_idx" in ds:
+                y_idx_attrs = dict(ds["y_idx"].attrs)
                 ds["y_idx"] = (
                     ["x", "theta"],
                     np.broadcast_to(
                         np.arange(ny_cur)[None, :], (nx_cur, ny_cur)
                     ).copy(),
+                    y_idx_attrs,
                 )
 
         ds.attrs = dict(ds.attrs)
@@ -483,23 +503,31 @@ class HermesDataArrayAccessor(BoutDataArrayAccessor):
 
     def clear_guards(self):
         """
-        Set guard cell values to np.nan
+        Set guard cell values to np.nan.
+
+        Works lazily on dask-backed arrays and handles 1D/2D/3D/4D DataArrays
+        as well as integer and boolean dtypes.
         """
         ds = self.data.copy()
-        has_x = self.data.metadata["MXG"] > 0
-        has_y = self.data.metadata["MYG"] > 0
-        if (has_x or has_y) and np.issubdtype(ds.dtype, np.integer):
-            ds = ds.astype(float)
+        has_x = self.data.metadata["MXG"] > 0 and "x" in ds.dims
+        has_y = self.data.metadata["MYG"] > 0 and "theta" in ds.dims
 
-        # Clear radial guards if they exist
-        if has_x:
-            xguards = selector_radial(self.data, "xguards")
-            ds[{"x": xguards, "theta": slice(None)}] = np.nan
+        with xr.set_options(keep_attrs=True):
+            # Clear radial guards if they exist
+            if has_x:
+                xguards = selector_radial(self.data, "xguards")
+                x_keep = xr.DataArray(
+                    ~np.isin(np.arange(ds.sizes["x"]), xguards), dims=("x",)
+                )
+                ds = ds.where(x_keep)
 
-        # Clear target guards if they exist
-        if has_y:
-            yguards = selector_poloidal(self.data, "yguards")
-            ds[{"x": slice(None), "theta": yguards}] = np.nan
+            # Clear target guards if they exist
+            if has_y:
+                yguards = selector_poloidal(self.data, "yguards")
+                y_keep = xr.DataArray(
+                    ~np.isin(np.arange(ds.sizes["theta"]), yguards), dims=("theta",)
+                )
+                ds = ds.where(y_keep)
 
         return ds
 
