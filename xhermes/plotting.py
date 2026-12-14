@@ -5,6 +5,40 @@ import numpy as np
 from .selectors import selector_2d
 
 
+def _resolve_rz_names(ds):
+    if "Rxy" in ds.keys():
+        return "Rxy", "Zxy"
+    if "R" in ds.keys():
+        return "R", "Z"
+    raise KeyError("RZ coordinates not found in dataset")
+
+
+def build_poloidal_vertices(ds):
+    """Build a vectorised (Nx, Ny, 4, 2) array of cell corner polygons in (R, Z)."""
+    if "Rxy_lower_right_corners" not in ds.keys():
+        raise ValueError("Cell corners not present in mesh, cannot do polygon plot")
+
+    r_corners = np.stack(
+        [
+            np.asarray(ds["Rxy_lower_left_corners"], dtype=np.float64),
+            np.asarray(ds["Rxy_lower_right_corners"], dtype=np.float64),
+            np.asarray(ds["Rxy_upper_right_corners"], dtype=np.float64),
+            np.asarray(ds["Rxy_upper_left_corners"], dtype=np.float64),
+        ],
+        axis=-1,
+    )
+    z_corners = np.stack(
+        [
+            np.asarray(ds["Zxy_lower_left_corners"], dtype=np.float64),
+            np.asarray(ds["Zxy_lower_right_corners"], dtype=np.float64),
+            np.asarray(ds["Zxy_upper_right_corners"], dtype=np.float64),
+            np.asarray(ds["Zxy_upper_left_corners"], dtype=np.float64),
+        ],
+        axis=-1,
+    )
+    return np.stack([r_corners, z_corners], axis=-1)
+
+
 def plot_selection(
     ds,
     radial_region=None,
@@ -193,49 +227,10 @@ def plot_grid(
         raise Exception("RZ coordinates not found in dataset")
 
     if mode == "poloidal":
-        if "Rxy_lower_right_corners" not in ds.keys():
-            raise Exception("Cell corners not present in mesh, cannot do polygon plot")
-
-        else:
-            r_nodes = [
-                Rname,
-                "Rxy_lower_left_corners",
-                "Rxy_lower_right_corners",
-                "Rxy_upper_left_corners",
-                "Rxy_upper_right_corners",
-            ]
-            z_nodes = [
-                Zname,
-                "Zxy_lower_left_corners",
-                "Zxy_lower_right_corners",
-                "Zxy_upper_left_corners",
-                "Zxy_upper_right_corners",
-            ]
-            cell_r = np.concatenate(
-                [np.expand_dims(ds[x], axis=2) for x in r_nodes], axis=2
-            )
-            cell_z = np.concatenate(
-                [np.expand_dims(ds[x], axis=2) for x in z_nodes], axis=2
-            )
-
-        Nx = len(cell_r)
-        Ny = len(cell_r[0])
-        patches = []
-
-        idx = [np.array([1, 2, 4, 3, 1])]
-        patches = []
-        for i in range(Nx):
-            for j in range(Ny):
-                p = mpl.patches.Polygon(
-                    np
-                    .concatenate((cell_r[i][j][tuple(idx)], cell_z[i][j][tuple(idx)]))
-                    .reshape(2, 5)
-                    .T,
-                    fill=False,
-                    closed=True,
-                    facecolor=None,
-                )
-                patches.append(p)
+        verts = build_poloidal_vertices(ds)
+        Nx, Ny = verts.shape[:2]
+        cell_r = verts[..., 0]
+        cell_z = verts[..., 1]
 
         color_idx = np.zeros((Nx, Ny), dtype=int)
 
@@ -294,8 +289,8 @@ def plot_grid(
 
         colors_flat = color_idx.flatten()
 
-        polys = mpl.collections.PatchCollection(
-            patches,
+        polys = mpl.collections.PolyCollection(
+            verts.reshape(-1, 4, 2),
             alpha=1,
             norm=norm,
             cmap=cmap,
@@ -431,3 +426,164 @@ def plot_grid(
         ax.set_ylim(ylim)
 
     return ax
+
+
+def plot_annotations(
+    grid_or_path,
+    names=None,
+    *,
+    show_wall=True,
+    show_separatrix=True,
+    include_legacy=False,
+    save=None,
+    show=True,
+    dpi=150,
+    title=None,
+    axes=None,
+):
+    """Plot one or more grid annotations on side-by-side logical and poloidal views."""
+    from .annotations import (
+        domain_cell_mask,
+        list_annotations,
+        load_annotation_masks,
+        resolve_annotation_name,
+    )
+    from .load import HypnotoadGrid
+
+    if isinstance(grid_or_path, HypnotoadGrid):
+        grid = grid_or_path
+        if not getattr(grid, "filepath", None):
+            raise ValueError("HypnotoadGrid has no filepath to read annotations from.")
+        grid_path = grid.filepath
+    else:
+        grid_path = str(grid_or_path)
+        grid = HypnotoadGrid(grid_path)
+
+    infos = list_annotations(grid_path, include_legacy=include_legacy)
+    masks = load_annotation_masks(grid_path, include_legacy=include_legacy)
+
+    if names is not None:
+        if isinstance(names, str):
+            names = [names]
+        by_name = {info.name: info for info in infos}
+        selected = []
+        for raw in names:
+            if raw in by_name:
+                selected.append(by_name[raw])
+            else:
+                prefixed = resolve_annotation_name(raw, exact_name=False)
+                if prefixed in by_name:
+                    selected.append(by_name[prefixed])
+                else:
+                    raise KeyError(
+                        f"Annotation '{raw}' not found. Available: {list(by_name.keys())}"
+                    )
+        infos = selected
+
+    if axes is None:
+        fig, axes = plt.subplots(1, 2, figsize=(11, 5.5), dpi=dpi)
+        own_fig = True
+    else:
+        if len(axes) != 2:
+            raise ValueError("axes must contain exactly two matplotlib Axes objects.")
+        fig = axes[0].get_figure()
+        own_fig = False
+
+    ax_log, ax_pol = axes
+    m = grid.metadata
+    nx, ny = int(m["nxg"]), int(m["nyg"])
+    dom_mask = domain_cell_mask(grid)
+
+    # Base RGBA grid: white domain cells, light grey guard cells
+    rgba = np.ones((nx, ny, 4), dtype=np.float64)
+    rgba[~dom_mask] = [0.88, 0.88, 0.88, 1.0]
+
+    palette = plt.get_cmap("tab20")
+    legend_handles = [
+        mpl.patches.Patch(facecolor=(0.88, 0.88, 0.88, 1.0), edgecolor="grey", label="Guard cells")
+    ]
+    for idx, info in enumerate(infos):
+        col = np.array(palette(idx % 20))
+        active = masks[info.name] > 0.5
+        rgba[active] = col
+        legend_handles.append(
+            mpl.patches.Patch(
+                facecolor=col,
+                edgecolor="black",
+                linewidth=0.4,
+                label=f"{info.name} ({info.cell_count} cells, {info.volume:.3g} m^3)",
+            )
+        )
+
+    # Logical panel (Y horizontal, X vertical)
+    ax_log.imshow(rgba, origin="lower", aspect="auto", interpolation="nearest")
+    if show_separatrix:
+        ax_log.axhline(m["ixseps1g"] - 0.5, color="black", lw=1.0, ls="--")
+        if "single-null" not in m["topology"] and m["ixseps2g"] != m["ixseps1g"]:
+            ax_log.axhline(m["ixseps2g"] - 0.5, color="black", lw=0.8, ls=":")
+    ax_log.set_xlabel("Y index (poloidal)")
+    ax_log.set_ylabel("X index (radial)")
+    ax_log.set_title("Logical grid")
+
+    # Poloidal panel
+    Rname, Zname = _resolve_rz_names(grid)
+    R = np.asarray(grid[Rname], dtype=np.float64)
+    Z = np.asarray(grid[Zname], dtype=np.float64)
+    if "Rxy_lower_right_corners" in grid.keys():
+        verts = build_poloidal_vertices(grid)
+        polys = mpl.collections.PolyCollection(
+            verts.reshape(-1, 4, 2),
+            facecolors=rgba.reshape(-1, 4),
+            edgecolors=(0.2, 0.2, 0.2, 0.35),
+            linewidths=0.15,
+            antialiaseds=True,
+        )
+        ax_pol.add_collection(polys)
+        ax_pol.set_xlim(verts[..., 0].min(), verts[..., 0].max())
+        ax_pol.set_ylim(verts[..., 1].min(), verts[..., 1].max())
+    else:
+        ax_pol.scatter(R.ravel(), Z.ravel(), c=rgba.reshape(-1, 4), s=8)
+
+    if show_separatrix:
+        ax_pol.plot(
+            R[m["ixseps1g"], :],
+            Z[m["ixseps1g"], :],
+            color="black",
+            lw=0.8,
+            ls="--",
+            alpha=0.7,
+        )
+    if show_wall and "closed_wall_R" in grid.keys() and "closed_wall_Z" in grid.keys():
+        ax_pol.plot(
+            np.asarray(grid["closed_wall_R"], dtype=np.float64),
+            np.asarray(grid["closed_wall_Z"], dtype=np.float64),
+            color="black",
+            lw=1.2,
+            label="Wall",
+        )
+
+    ax_pol.set_aspect("equal", adjustable="box")
+    ax_pol.set_xlabel("R [m]")
+    ax_pol.set_ylabel("Z [m]")
+    ax_pol.set_title("Poloidal grid")
+
+    ax_pol.legend(
+        handles=legend_handles,
+        loc="upper left",
+        bbox_to_anchor=(1.02, 1.0),
+        fontsize="x-small",
+        frameon=True,
+    )
+
+    if title is None:
+        title = f"Annotations ({len(infos)} shown)"
+    fig.suptitle(title)
+
+    if own_fig:
+        fig.tight_layout()
+        if save is not None:
+            fig.savefig(str(save), dpi=dpi, bbox_inches="tight")
+        if show:
+            plt.show()
+
+    return fig, axes

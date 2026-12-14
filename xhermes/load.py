@@ -449,15 +449,22 @@ class HypnotoadGrid:
             Path to the Hypnotoad grid file (netCDF)
         """
 
+        self.filepath = str(gridfilepath)
         self._data = dict()
+        self._attrs = dict()
         with ncDataset(gridfilepath, "r") as ds:
             for name, var in ds.variables.items():
                 self._data[name] = var[:]
+                self._attrs[name] = {
+                    attr: var.getncattr(attr) for attr in var.ncattrs()
+                }
 
         # Reproduce xBOUT variable name changes
         if "Rxy_corners" in self._data:
             self._data["Rxy_lower_left_corners"] = self._data.pop("Rxy_corners")
             self._data["Zxy_lower_left_corners"] = self._data.pop("Zxy_corners")
+            self._attrs["Rxy_lower_left_corners"] = self._attrs.pop("Rxy_corners", {})
+            self._attrs["Zxy_lower_left_corners"] = self._attrs.pop("Zxy_corners", {})
 
         # Add metadata for compatibility with Hermes-3 result dataset tools
         self._add_metadata()
@@ -494,6 +501,10 @@ class HypnotoadGrid:
                 new._data[key] = item.copy()
 
         new.metadata = self.metadata.copy()
+        new.filepath = getattr(self, "filepath", None)
+        new._attrs = {
+            k: v.copy() for k, v in getattr(self, "_attrs", {}).items()
+        }
 
         return new
 

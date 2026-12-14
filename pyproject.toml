@@ -20,6 +20,9 @@ classifiers=[
 ]
 dependencies = ["xarray", "xbout"]
 
+[project.scripts]
+xhermes-grid = "xhermes.cli:main"
+
 [tool.setuptools]
 packages = ["xhermes"]
 
