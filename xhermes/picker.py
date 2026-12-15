@@ -427,7 +427,6 @@ class GridAnnotationPicker:
             output=self.output,
             overwrite=True,
             exact_name=True,
-            guards=self.allow_guards,
             description=self.description,
             recipe=recipe,
         )

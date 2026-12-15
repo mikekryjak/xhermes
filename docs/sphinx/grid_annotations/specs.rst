@@ -52,18 +52,16 @@ An exported JSON specification has the following top-level structure:
        {
          "name": "region_core",
          "exact_name": true,
-         "guards": true,
-         "description": "Core bulk region (fills inner X guards for flat diffusivity)",
+         "description": "Core bulk region",
          "spec": {
            "type": "selector",
-           "radial": "core_guards",
+           "radial": "core",
            "poloidal": "core"
          }
        },
        {
          "name": "region_wall_not_target",
          "exact_name": true,
-         "guards": false,
          "description": "Outer SOL wall excluding divertor targets",
          "spec": {
            "type": "expression",
@@ -73,7 +71,6 @@ An exported JSON specification has the following top-level structure:
        {
          "name": "region_puff_clicked",
          "exact_name": true,
-         "guards": false,
          "description": "Interactively picked gas puff",
          "spec": {
            "type": "cells",
@@ -96,7 +93,6 @@ is generated before evaluating custom entries in ``"annotations"``:
        {
          "name": "is_pump",
          "exact_name": true,
-         "guards": false,
          "description": "Outer lower divertor pump",
          "spec": {
            "type": "selector",
@@ -106,7 +102,6 @@ is generated before evaluating custom entries in ``"annotations"``:
        },
        {
          "name": "wall_no_pump",
-         "guards": false,
          "description": "SOL wall without pump",
          "spec": {
            "type": "expression",

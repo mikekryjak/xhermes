@@ -32,7 +32,6 @@ class AnnotationInfo:
     cell_count: int
     domain_cell_count: int
     volume: float
-    guards: bool
     source: str
     description: str
     volume_var: str | None
@@ -103,7 +102,7 @@ def build_mask_from_selector(
     poloidal_region: str,
     *,
     include_guards: bool | None = None,
-) -> tuple[np.ndarray, bool]:
+) -> np.ndarray:
     """Build a 0/1 float64 mask from an xhermes (radial, poloidal) selector pair."""
     m = grid.metadata
     nx, ny = int(m["nxg"]), int(m["nyg"])
@@ -122,14 +121,14 @@ def build_mask_from_selector(
     mask_bool = np.outer(x_bool, y_bool)
 
     if include_guards is None:
-        guards_flag = ("guard" in radial_region) or ("guard" in poloidal_region)
+        keep_guards = ("guard" in radial_region) or ("guard" in poloidal_region)
     else:
-        guards_flag = bool(include_guards)
+        keep_guards = bool(include_guards)
 
-    if not guards_flag:
+    if not keep_guards:
         mask_bool &= domain_cell_mask(grid)
 
-    return mask_bool.astype(np.float64), guards_flag
+    return mask_bool.astype(np.float64)
 
 
 def parse_index_spec(spec: str, length: int, axis_name: str = "index") -> list[int]:
@@ -271,66 +270,50 @@ def evaluate_mask_expression(
 
 
 def default_preset_entries(grid: HypnotoadGrid) -> list[dict[str, Any]]:
-    """Return the compact standard region preset entries for a grid's topology."""
-    m = grid.metadata
-    topology = m["topology"]
-    has_xguards = int(m["MXG"]) > 0
-    has_yguards = int(m["MYG"]) > 0
-
-    core_r = "core_guards" if has_xguards else "core"
-    sol_r = "sol_guards" if has_xguards else "sol"
-    pfr_r = "pfr_guards" if has_xguards else "pfr"
-    sol_p = "sol_guards" if has_yguards else "sol"
-    pfr_p = "pfr_guards" if has_yguards else "pfr"
+    """Return the compact domain-only standard region preset entries for a grid's topology."""
+    topology = grid.metadata["topology"]
 
     entries: list[dict[str, Any]] = [
         {
             "name": "core",
-            "radial": core_r,
+            "radial": "core",
             "poloidal": "core",
-            "guards": has_xguards,
-            "description": "Core bulk region (fills inner X guards for flat diffusivity)",
+            "description": "Core bulk region",
         },
         {
             "name": "sol",
-            "radial": sol_r,
-            "poloidal": sol_p,
-            "guards": has_xguards or has_yguards,
-            "description": "SOL bulk region (fills adjacent guards for flat diffusivity)",
+            "radial": "sol",
+            "poloidal": "sol",
+            "description": "SOL bulk region",
         },
         {
             "name": "pfr",
-            "radial": pfr_r,
-            "poloidal": pfr_p,
-            "guards": has_xguards or has_yguards,
-            "description": "PFR bulk region (fills adjacent guards for flat diffusivity)",
+            "radial": "pfr",
+            "poloidal": "pfr",
+            "description": "PFR bulk region",
         },
         {
             "name": "core_boundary",
             "radial": "boundary_xlow",
             "poloidal": "core",
-            "guards": False,
             "description": "Innermost core domain cells",
         },
         {
             "name": "sol_boundary",
             "radial": "boundary_xup",
             "poloidal": "sol",
-            "guards": False,
             "description": "Outermost SOL domain cells",
         },
         {
             "name": "pfr_boundary",
             "radial": "boundary_xlow",
             "poloidal": "pfr",
-            "guards": False,
             "description": "Innermost PFR domain cells",
         },
         {
             "name": "targets",
             "radial": "domain",
             "poloidal": "targets",
-            "guards": False,
             "description": "All divertor target domain cells",
         },
     ]
@@ -353,7 +336,6 @@ def default_preset_entries(grid: HypnotoadGrid) -> list[dict[str, Any]]:
                 "name": tname,
                 "radial": "domain",
                 "poloidal": tname,
-                "guards": False,
                 "description": f"{tname.replace('_', ' ').capitalize()} domain cells",
             }
         )
@@ -364,21 +346,18 @@ def default_preset_entries(grid: HypnotoadGrid) -> list[dict[str, Any]]:
                 "name": "omp",
                 "radial": "domain",
                 "poloidal": "outer_midplane",
-                "guards": False,
                 "description": "Outer midplane straddling pair across radial domain",
             },
             {
                 "name": "imp",
                 "radial": "domain",
                 "poloidal": "inner_midplane",
-                "guards": False,
                 "description": "Inner midplane straddling pair across radial domain",
             },
             {
                 "name": "omp_sep",
                 "radial": "separatrix",
                 "poloidal": "outer_midplane",
-                "guards": False,
                 "description": "Outer midplane separatrix straddling 2x2 cells",
             },
         ]
@@ -431,11 +410,6 @@ def list_annotations(
             else:
                 volume = compute_mask_volume(grid, arr)
 
-            guards = (
-                bool(int(var.getncattr("guards")))
-                if "guards" in var.ncattrs()
-                else bool(cell_count > dom_count)
-            )
             source = (
                 str(var.getncattr("source"))
                 if "source" in var.ncattrs()
@@ -459,7 +433,6 @@ def list_annotations(
                     cell_count=cell_count,
                     domain_cell_count=dom_count,
                     volume=volume,
-                    guards=guards,
                     source=source,
                     description=description,
                     volume_var=vol_var,
@@ -633,16 +606,11 @@ def write_annotations(
         # Strictly binarise to 0.0 / 1.0
         mask = np.where(mask > 0.5, 1.0, 0.0).astype(np.float64)
 
-        guards = bool(entry.get("guards", False))
-        if not guards:
-            mask = np.where(domain_cell_mask(grid), mask, 0.0)
-
         vol = compute_mask_volume(grid, mask)
         attrs: dict[str, Any] = {
             "bout_type": "Field2D",
             ANNOTATION_ATTR: 1,
             "source": str(entry.get("source", ANNOTATION_SOURCE)),
-            "guards": 1 if guards else 0,
             "volume_var": volume_var_name(var_name),
             "description": str(entry.get("description", "")),
         }
@@ -664,7 +632,6 @@ def set_annotation(
     output: str | Path | None = None,
     overwrite: bool = False,
     exact_name: bool = False,
-    guards: bool = False,
     description: str = "",
     recipe: dict[str, Any] | None = None,
 ) -> AnnotationInfo:
@@ -676,7 +643,6 @@ def set_annotation(
                 "name": name,
                 "mask": mask,
                 "exact_name": exact_name,
-                "guards": guards,
                 "description": description,
                 "recipe": recipe,
             }
@@ -693,22 +659,21 @@ def init_default_annotations(
     output: str | Path | None = None,
     overwrite: bool = False,
 ) -> list[AnnotationInfo]:
-    """Write the compact standard region preset to a grid file."""
+    """Write the compact domain-only standard region preset to a grid file."""
     grid = HypnotoadGrid(str(gridfilepath))
     entries = []
     for preset in default_preset_entries(grid):
-        mask, guards = build_mask_from_selector(
+        mask = build_mask_from_selector(
             grid,
             preset["radial"],
             preset["poloidal"],
-            include_guards=preset["guards"],
+            include_guards=False,
         )
         entries.append(
             {
                 "name": preset["name"],
                 "mask": mask,
                 "exact_name": False,
-                "guards": guards,
                 "description": preset["description"],
                 "recipe": {
                     "type": "selector",
@@ -792,7 +757,6 @@ def export_annotations_spec(
             {
                 "name": info.name,
                 "exact_name": True,
-                "guards": info.guards,
                 "description": info.description,
                 "spec": spec_body,
             }
@@ -840,11 +804,11 @@ def apply_annotations_spec(
 
     if payload.get("preset") == "default":
         for preset in default_preset_entries(grid):
-            mask, guards = build_mask_from_selector(
+            mask = build_mask_from_selector(
                 grid,
                 preset["radial"],
                 preset["poloidal"],
-                include_guards=preset["guards"],
+                include_guards=False,
             )
             full_name = resolve_annotation_name(preset["name"], exact_name=False)
             available[full_name] = mask
@@ -853,7 +817,6 @@ def apply_annotations_spec(
                     "name": preset["name"],
                     "mask": mask,
                     "exact_name": False,
-                    "guards": guards,
                     "description": preset["description"],
                     "recipe": {
                         "type": "selector",
@@ -866,32 +829,36 @@ def apply_annotations_spec(
     for item in payload.get("annotations", []):
         exact_name = bool(item.get("exact_name", False))
         full_name = resolve_annotation_name(item["name"], exact_name=exact_name)
-        guards = bool(item.get("guards", False))
         desc = str(item.get("description", ""))
         spec = item["spec"]
         spec_type = spec["type"]
 
         if spec_type == "selector":
-            mask, guards = build_mask_from_selector(
+            mask = build_mask_from_selector(
                 grid,
                 spec["radial"],
                 spec["poloidal"],
-                include_guards=guards,
+                include_guards=spec.get("include_guards"),
             )
         elif spec_type == "cells":
             mask = build_mask_from_cells(
-                grid, spec["cells"], include_guards=guards
+                grid,
+                spec["cells"],
+                include_guards=bool(spec.get("include_guards", True)),
             )
         elif spec_type == "indices":
             mask = build_mask_from_indices(
-                grid, spec["x"], spec["y"], include_guards=guards
+                grid,
+                spec["x"],
+                spec["y"],
+                include_guards=bool(spec.get("include_guards", False)),
             )
         elif spec_type == "expression":
             mask = evaluate_mask_expression(
                 spec["expression"],
                 available,
                 grid,
-                include_guards=guards,
+                include_guards=bool(spec.get("include_guards", False)),
             )
         else:
             raise ValueError(f"Unsupported spec type '{spec_type}' for '{full_name}'.")
@@ -902,7 +869,6 @@ def apply_annotations_spec(
                 "name": full_name,
                 "mask": mask,
                 "exact_name": True,
-                "guards": guards,
                 "description": desc,
                 "recipe": spec,
             }

@@ -213,21 +213,13 @@ def test_init_default_annotations_partition_and_volumes(tmp_path, topology):
     dom_mask = domain_cell_mask(grid)
     dv = compute_cell_volumes(grid)
 
-    # Bulk masks must partition the entire grid (domain + guards) with zero overlap or gap
+    # Bulk masks must partition the interior domain cleanly with zero overlap/gap and zero guards
     total = masks["region_core"] + masks["region_sol"] + masks["region_pfr"]
-    npt.assert_array_equal(total, np.ones_like(total))
+    npt.assert_array_equal(total, dom_mask.astype(np.float64))
 
-    # Localized masks must have zero in all guard cells
-    for loc_name in (
-        "region_core_boundary",
-        "region_sol_boundary",
-        "region_pfr_boundary",
-        "region_targets",
-        "region_omp",
-        "region_imp",
-        "region_omp_sep",
-    ):
-        assert np.all(masks[loc_name][~dom_mask] == 0.0), f"{loc_name} leaked into guards"
+    # All standard preset masks must be domain-only (zero in all guard cells)
+    for info in written:
+        assert np.all(masks[info.name][~dom_mask] == 0.0), f"{info.name} leaked into guards"
 
     # region_omp_sep must select exactly the 2x2 straddling cells
     assert int(np.count_nonzero(masks["region_omp_sep"] > 0.5)) == 4
@@ -240,6 +232,7 @@ def test_init_default_annotations_partition_and_volumes(tmp_path, topology):
             assert var.getncattr("bout_type") == "Field2D"
             assert int(var.getncattr(ANNOTATION_ATTR)) == 1
             assert var.getncattr("source") == "xhermes"
+            assert "guards" not in var.ncattrs()
 
             vol_var = ds.variables[f"{info.name}_vol"]
             assert vol_var.shape == ()
@@ -248,6 +241,39 @@ def test_init_default_annotations_partition_and_volumes(tmp_path, topology):
 
             expected_vol = float(np.sum(dv[(masks[info.name] > 0.5) & dom_mask]))
             assert float(vol_var[...]) == pytest.approx(expected_vol, rel=1e-12)
+
+
+def test_user_can_write_mask_with_guards(tmp_path):
+    grid_path = make_synthetic_grid(tmp_path / "guards_opt_in.nc", topology="cdn")
+    grid = xhermes.HypnotoadGrid(str(grid_path))
+    dom_mask = domain_cell_mask(grid)
+    dv = compute_cell_volumes(grid)
+
+    # Caller-supplied mask containing guard cells is preserved verbatim
+    custom = build_mask_from_indices(grid, "0:4", "0:6", include_guards=True)
+    assert np.any((custom > 0.5) & (~dom_mask))
+    info = set_annotation(
+        grid_path,
+        "with_guards",
+        custom,
+        recipe={"type": "indices", "x": "0:4", "y": "0:6", "include_guards": True},
+    )
+    assert info.cell_count > info.domain_cell_count
+    assert info.volume == pytest.approx(
+        float(np.sum(dv[(custom > 0.5) & dom_mask])), rel=1e-12
+    )
+
+    # Export and reapply preserves guard cells without storing a guards NetCDF attribute
+    with ncDataset(str(grid_path), "r") as ds:
+        assert "guards" not in ds.variables["region_with_guards"].ncattrs()
+
+    spec = export_annotations_spec(grid_path)
+    assert "guards" not in spec["annotations"][0]
+    rebuilt = make_synthetic_grid(tmp_path / "rebuilt_guards.nc", topology="cdn")
+    apply_annotations_spec(rebuilt, spec)
+    npt.assert_array_equal(
+        load_annotation_masks(rebuilt)["region_with_guards"], custom
+    )
 
 
 def test_write_safety_overwrite_and_removal(tmp_path):
@@ -322,10 +348,11 @@ def test_expression_and_json_spec_portability(tmp_path):
     applied = apply_annotations_spec(grid_fine, spec_path)
     assert len(applied) == len(spec["annotations"])
     fine_masks = load_annotation_masks(grid_fine)
+    fine_grid = xhermes.HypnotoadGrid(str(grid_fine))
     assert fine_masks["region_core"].shape == (16, 44)
-    assert np.all(
-        fine_masks["region_core"] + fine_masks["region_sol"] + fine_masks["region_pfr"]
-        == 1.0
+    npt.assert_array_equal(
+        fine_masks["region_core"] + fine_masks["region_sol"] + fine_masks["region_pfr"],
+        domain_cell_mask(fine_grid).astype(np.float64),
     )
 
     # Verify explicit cell-based spec round-trips identically on the same grid
@@ -366,7 +393,7 @@ def test_real_cdn_grid_smoke(tmp_path):
         np.asarray(grid["region_core"])
         + np.asarray(grid["region_sol"])
         + np.asarray(grid["region_pfr"]),
-        np.ones((40, 208)),
+        domain_cell_mask(grid).astype(np.float64),
     )
     stripped = grid.remove_guards()
     assert stripped.metadata["MXG"] == 0

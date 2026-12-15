@@ -69,7 +69,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
             str(info.cell_count),
             str(info.domain_cell_count),
             f"{info.volume:.4g}",
-            "yes" if info.guards else "no",
             info.source or "-",
             info.description,
         ]
@@ -78,7 +77,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
     print(
         _format_table(
             rows,
-            ["Name", "Cells", "Domain", "Volume [m^3]", "Guards", "Source", "Description"],
+            ["Name", "Cells", "Domain", "Volume [m^3]", "Source", "Description"],
         )
     )
     return 0
@@ -128,33 +127,41 @@ def _cmd_set(args: argparse.Namespace) -> int:
     if has_sel:
         if args.radial is None or args.poloidal is None:
             raise ValueError("--radial and --poloidal must be provided together.")
-        mask, guards = build_mask_from_selector(
+        mask = build_mask_from_selector(
             grid,
             args.radial,
             args.poloidal,
             include_guards=args.guards,
         )
-        recipe = {
+        recipe: dict[str, object] = {
             "type": "selector",
             "radial": args.radial,
             "poloidal": args.poloidal,
         }
+        if args.guards is not None:
+            recipe["include_guards"] = bool(args.guards)
     elif has_idx:
         if args.x is None or args.y is None:
             raise ValueError("--x and --y must be provided together.")
-        guards = bool(args.guards) if args.guards is not None else False
-        mask = build_mask_from_indices(grid, args.x, args.y, include_guards=guards)
+        include_guards = bool(args.guards) if args.guards is not None else False
+        mask = build_mask_from_indices(
+            grid, args.x, args.y, include_guards=include_guards
+        )
         recipe = {"type": "indices", "x": args.x, "y": args.y}
+        if include_guards:
+            recipe["include_guards"] = True
     else:
-        guards = bool(args.guards) if args.guards is not None else False
+        include_guards = bool(args.guards) if args.guards is not None else False
         available = load_annotation_masks(args.grid, include_legacy=True)
         mask = evaluate_mask_expression(
             args.expr,
             available,
             grid,
-            include_guards=guards,
+            include_guards=include_guards,
         )
         recipe = {"type": "expression", "expression": args.expr}
+        if include_guards:
+            recipe["include_guards"] = True
 
     info = set_annotation(
         args.grid,
@@ -163,14 +170,13 @@ def _cmd_set(args: argparse.Namespace) -> int:
         output=args.output,
         overwrite=args.overwrite,
         exact_name=args.exact_name,
-        guards=guards,
         description=args.description,
         recipe=recipe,
     )
     dest = args.output or args.grid
     print(
         f"Saved {info.name} to {dest} "
-        f"({info.cell_count} cells, vol={info.volume:.4g} m^3, guards={'yes' if info.guards else 'no'})"
+        f"({info.cell_count} cells, vol={info.volume:.4g} m^3)"
     )
     return 0
 

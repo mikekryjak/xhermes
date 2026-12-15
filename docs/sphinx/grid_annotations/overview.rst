@@ -56,7 +56,7 @@ piecewise-constant anomalous transport or volume-normalised volumetric sources:
 .. code-block:: ini
 
    [d+]
-   # Spatially varying diffusivity across bulk regions (guards filled consistently)
+   # Spatially varying diffusivity across bulk regions
    anomalous_D = 0.2 * region_core + 0.5 * region_sol + 0.5 * region_pfr
 
    # Volumetric particle source normalised by the active domain volume of the puff
@@ -98,9 +98,6 @@ dimensions of ``Rxy`` (``(nxg, nyg)``), strictly binarised to ``0.0`` and
    * - ``source``
      - ``"xhermes"``
      - Provenance tag for tools that wrote the annotation.
-   * - ``guards``
-     - ``0`` or ``1``
-     - ``1`` if guard cells are permitted to be active; ``0`` if guard cells are zeroed.
    * - ``volume_var``
      - ``"region_puff1_vol"``
      - Name of the companion scalar volume variable.
@@ -125,7 +122,7 @@ Cell volumes are computed assuming toroidal axisymmetry:
    dV = dx \, dy \, (2\pi) \, J
 
 and summed **only over interior domain cells** (excluding X and Y guard cells),
-even when ``guards=1`` is enabled on the mask.
+even if a custom mask activates guard cells.
 
 Legacy variables
 ~~~~~~~~~~~~~~~~
@@ -162,97 +159,78 @@ Standard region preset (``init``)
 ---------------------------------
 
 :func:`~xhermes.annotations.init_default_annotations` (and ``xhermes-grid init``) writes a
-compact, topology-aware set of standard annotations derived from xHermes
-selectors.
+compact, topology-aware set of **domain-only** standard annotations derived
+from xHermes selectors. All guard cells are zero in the default preset, and the
+bulk masks partition the interior domain cleanly with zero overlap or gap:
 
-Guard-cell policy
-~~~~~~~~~~~~~~~~~
+.. code-block:: python
 
-- **Bulk regions** (``region_core``, ``region_sol``, ``region_pfr``) extend into
-  their adjacent X/Y guard cells whenever guards are present (``MXG > 0`` or
-  ``MYG > 0``). Together they form a complete, non-overlapping partition of the
-  entire ``(nxg, nyg)`` grid:
+   region_core + region_sol + region_pfr == domain_cell_mask(grid)
 
-  .. code-block:: python
-
-     region_core + region_sol + region_pfr == 1.0  # everywhere (domain + guards)
-
-  This ensures piecewise-constant profiles (e.g. ``anomalous_D``) do not drop to
-  zero in guard cells.
-- **Boundary, target, and midplane regions** always have ``guards=0`` (all guard
-  cells are zeroed).
+Users who need a custom mask that includes guard cells can still write one
+freely—by passing a mask array containing guard cells directly to
+:func:`~xhermes.annotations.set_annotation`, using a ``*_guards`` selector,
+passing ``--guards`` to ``xhermes-grid set`` or ``xhermes-grid pick``, or
+passing ``include_guards=True`` to the mask builder functions.
 
 Preset regions
 ~~~~~~~~~~~~~~
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 18 22 10 26
+   :widths: 28 18 24 30
 
    * - Variable name
      - Radial selector
      - Poloidal selector
-     - Guards
      - Notes
    * - ``region_core``
-     - ``core_guards`` (or ``core``)
      - ``core``
-     - Yes (if ``MXG > 0``)
+     - ``core``
      - Core bulk region
    * - ``region_sol``
-     - ``sol_guards`` (or ``sol``)
-     - ``sol_guards`` (or ``sol``)
-     - Yes (if guards)
+     - ``sol``
+     - ``sol``
      - SOL bulk region
    * - ``region_pfr``
-     - ``pfr_guards`` (or ``pfr``)
-     - ``pfr_guards`` (or ``pfr``)
-     - Yes (if guards)
+     - ``pfr``
+     - ``pfr``
      - PFR bulk region
    * - ``region_core_boundary``
      - ``boundary_xlow``
      - ``core``
-     - No
      - Innermost core domain cells
    * - ``region_sol_boundary``
      - ``boundary_xup``
      - ``sol``
-     - No
      - Outermost SOL domain cells
    * - ``region_pfr_boundary``
      - ``boundary_xlow``
      - ``pfr``
-     - No
      - Innermost PFR domain cells
    * - ``region_targets``
      - ``domain``
      - ``targets``
-     - No
      - All divertor target domain cells
    * - ``region_inner_target``, ``region_outer_target``
      - ``domain``
      - matching target selector
-     - No
      - Single-null topologies
    * - ``region_inner_lower_target``, ``region_inner_upper_target``, ``region_outer_upper_target``, ``region_outer_lower_target``
      - ``domain``
      - matching target selector
-     - No
      - Double-null topologies
    * - ``region_omp``
      - ``domain``
      - ``outer_midplane``
-     - No
      - Outer midplane straddling pair
    * - ``region_imp``
      - ``domain``
      - ``inner_midplane``
-     - No
      - Inner midplane straddling pair
    * - ``region_omp_sep``
      - ``separatrix``
      - ``outer_midplane``
-     - No
      - 2x2 cells straddling OMP separatrix
 
 .. note::
