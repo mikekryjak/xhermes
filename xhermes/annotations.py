@@ -1,27 +1,49 @@
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass
-import json
 import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any
 
 from netCDF4 import Dataset as ncDataset
 import numpy as np
 
-from .load import HypnotoadGrid
-from .selectors import selector_2d, selector_poloidal, selector_radial
+from .selectors import selector_mask, selector_poloidal, selector_radial
+
+if TYPE_CHECKING:
+    from .load import HypnotoadGrid
 
 DEFAULT_PREFIX = "region_"
 ANNOTATION_ATTR = "grid_annotation"
 ANNOTATION_VOL_ATTR = "grid_annotation_vol"
-ANNOTATION_SOURCE = "xhermes"
-SPEC_SCHEMA_VERSION = 1
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+_COMMON_PRESET_HEAD = (
+    ("core", "core", "core", "Core bulk region"),
+    ("sol", "sol", "sol", "SOL bulk region"),
+    ("pfr", "pfr", "pfr", "PFR bulk region"),
+    ("core_boundary", "boundary_xlow", "core", "Innermost core domain cells"),
+    ("sol_boundary", "boundary_xup", "sol", "Outermost SOL domain cells"),
+    ("pfr_boundary", "boundary_xlow", "pfr", "Innermost PFR domain cells"),
+    ("targets", "domain", "targets", "All divertor target domain cells"),
+)
+
+_COMMON_PRESET_TAIL = (
+    ("omp", "domain", "outer_midplane", "Outer midplane straddling pair across radial domain"),
+    ("imp", "domain", "inner_midplane", "Inner midplane straddling pair across radial domain"),
+    ("omp_sep", "separatrix", "outer_midplane", "Outer midplane separatrix straddling 2x2 cells"),
+)
+
+_SN_TARGETS = ("inner_target", "outer_target")
+_DN_TARGETS = (
+    "inner_lower_target",
+    "inner_upper_target",
+    "outer_upper_target",
+    "outer_lower_target",
+)
 
 
 @dataclass(frozen=True)
@@ -32,11 +54,7 @@ class AnnotationInfo:
     cell_count: int
     domain_cell_count: int
     volume: float
-    source: str
-    description: str
-    volume_var: str | None
-    recipe: dict[str, Any] | None
-    is_legacy: bool = False
+    description: str = ""
 
 
 def resolve_annotation_name(
@@ -61,11 +79,28 @@ def volume_var_name(var_name: str) -> str:
     return f"{var_name}_vol"
 
 
+def is_annotation_attrs(attrs: dict[str, Any]) -> bool:
+    """Return True if variable attributes mark an xHermes annotation mask."""
+    return ANNOTATION_ATTR in attrs and int(attrs[ANNOTATION_ATTR]) == 1
+
+
+def is_annotation_vol_attrs(attrs: dict[str, Any]) -> bool:
+    """Return True if variable attributes mark an xHermes annotation volume."""
+    return ANNOTATION_VOL_ATTR in attrs and int(attrs[ANNOTATION_VOL_ATTR]) == 1
+
+
 def compute_cell_volumes(grid: HypnotoadGrid) -> np.ndarray:
-    """Compute 2D axisymmetric cell volumes dv = dx * dy * 2*pi * J in m^3."""
+    """Compute 2D axisymmetric cell volumes ``dv = dx * dy * 2*pi * J`` in m^3."""
     dx = np.asarray(grid["dx"], dtype=np.float64)
     dy = np.asarray(grid["dy"], dtype=np.float64)
-    J = np.asarray(grid["J"], dtype=np.float64)
+    if "J" in grid.keys():
+        J = np.asarray(grid["J"], dtype=np.float64)
+    elif "hthe" in grid.keys() and "Bpxy" in grid.keys():
+        J = np.asarray(grid["hthe"], dtype=np.float64) / np.asarray(
+            grid["Bpxy"], dtype=np.float64
+        )
+    else:
+        raise KeyError("Grid requires 'J' (or 'hthe' and 'Bpxy') to compute cell volumes.")
     return dx * dy * (2.0 * np.pi) * J
 
 
@@ -74,419 +109,318 @@ def domain_cell_mask(grid: HypnotoadGrid) -> np.ndarray:
     m = grid.metadata
     nx, ny = int(m["nxg"]), int(m["nyg"])
     mask = np.zeros((nx, ny), dtype=bool)
-    x_dom = selector_radial(grid, "domain")
-    mask[x_dom, :] = True
+    mask[selector_radial(grid, "domain"), :] = True
     if int(m["MYG"]) > 0:
-        y_guards = selector_poloidal(grid, "yguards")
-        mask[:, y_guards] = False
+        mask[:, selector_poloidal(grid, "yguards")] = False
     return mask
 
 
 def compute_mask_volume(grid: HypnotoadGrid, mask: np.ndarray) -> float:
     """Sum cell volumes over active domain cells in a mask (excluding guard cells)."""
-    mask_bool = np.asarray(mask, dtype=np.float64) > 0.5
-    active_domain = mask_bool & domain_cell_mask(grid)
-    dv = compute_cell_volumes(grid)
-    return float(np.sum(dv[active_domain]))
+    active_domain = (np.asarray(mask, dtype=np.float64) > 0.5) & domain_cell_mask(grid)
+    return float(np.sum(compute_cell_volumes(grid)[active_domain]))
 
 
-def _selection_to_1d_bool(selection: Any, length: int) -> np.ndarray:
-    out = np.zeros(length, dtype=bool)
-    out[selection] = True
-    return out
-
-
-def build_mask_from_selector(
-    grid: HypnotoadGrid,
-    radial_region: str,
-    poloidal_region: str,
-    *,
-    include_guards: bool | None = None,
-) -> np.ndarray:
-    """Build a 0/1 float64 mask from an xhermes (radial, poloidal) selector pair."""
-    m = grid.metadata
-    nx, ny = int(m["nxg"]), int(m["nyg"])
-
-    # Validate region compatibility with selector_2d when it can express the pair directly
-    try:
-        rad_sel, pol_sel = selector_2d(grid, radial_region, poloidal_region)
-    except ValueError as exc:
-        if "non-contiguous index arrays" not in str(exc):
-            raise
-        rad_sel = selector_radial(grid, radial_region)
-        pol_sel = selector_poloidal(grid, poloidal_region)
-
-    x_bool = _selection_to_1d_bool(rad_sel, nx)
-    y_bool = _selection_to_1d_bool(pol_sel, ny)
-    mask_bool = np.outer(x_bool, y_bool)
-
-    if include_guards is None:
-        keep_guards = ("guard" in radial_region) or ("guard" in poloidal_region)
-    else:
-        keep_guards = bool(include_guards)
-
-    if not keep_guards:
-        mask_bool &= domain_cell_mask(grid)
-
-    return mask_bool.astype(np.float64)
-
-
-def parse_index_spec(spec: str, length: int, axis_name: str = "index") -> list[int]:
-    """Parse an index list like '36', '10:15', or '1,3,10:14' into sorted indices."""
-    text = spec.strip()
-    if not text:
-        raise ValueError(f"Empty {axis_name} specification.")
-    if text == ":":
-        return list(range(length))
-
-    indices: set[int] = set()
-    for part in text.split(","):
-        token = part.strip()
-        if not token:
-            continue
-        if ":" in token:
-            pieces = token.split(":")
-            if len(pieces) not in (2, 3):
-                raise ValueError(f"Invalid slice '{token}' for {axis_name}.")
-            start = int(pieces[0]) if pieces[0] else None
-            stop = int(pieces[1]) if pieces[1] else None
-            step = int(pieces[2]) if len(pieces) == 3 and pieces[2] else None
-            rng = range(*slice(start, stop, step).indices(length))
-            indices.update(rng)
-        else:
-            idx = int(token)
-            if idx < 0:
-                idx += length
-            if idx < 0 or idx >= length:
-                raise ValueError(
-                    f"{axis_name} {token} out of bounds for length {length}."
-                )
-            indices.add(idx)
-
-    if not indices:
-        raise ValueError(f"{axis_name} specification '{spec}' selected no cells.")
-    return sorted(indices)
-
-
-def build_mask_from_indices(
-    grid: HypnotoadGrid,
-    x_spec: str,
-    y_spec: str,
-    *,
-    include_guards: bool = False,
-) -> np.ndarray:
-    """Build a 0/1 float64 mask from radial and poloidal index specifications."""
-    m = grid.metadata
-    nx, ny = int(m["nxg"]), int(m["nyg"])
-    xs = parse_index_spec(x_spec, nx, axis_name="x")
-    ys = parse_index_spec(y_spec, ny, axis_name="y")
-    mask_bool = np.zeros((nx, ny), dtype=bool)
-    mask_bool[np.ix_(xs, ys)] = True
-    if not include_guards:
-        mask_bool &= domain_cell_mask(grid)
-    return mask_bool.astype(np.float64)
-
-
-def build_mask_from_cells(
-    grid: HypnotoadGrid,
-    cells: Iterable[tuple[int, int] | list[int]],
-    *,
-    include_guards: bool = False,
-) -> np.ndarray:
-    """Build a 0/1 float64 mask from explicit (x, y) cell index pairs."""
-    m = grid.metadata
-    nx, ny = int(m["nxg"]), int(m["nyg"])
-    mask_bool = np.zeros((nx, ny), dtype=bool)
-    for pair in cells:
-        if len(pair) != 2:
-            raise ValueError(f"Expected (x, y) cell pair, got {pair!r}.")
-        ix, iy = int(pair[0]), int(pair[1])
-        if not (0 <= ix < nx and 0 <= iy < ny):
-            raise ValueError(
-                f"Cell ({ix}, {iy}) is out of bounds for grid shape ({nx}, {ny})."
-            )
-        mask_bool[ix, iy] = True
-    if not include_guards:
-        mask_bool &= domain_cell_mask(grid)
-    return mask_bool.astype(np.float64)
-
-
-def mask_to_cells(mask: np.ndarray) -> list[list[int]]:
-    """Return sorted [[x, y], ...] coordinates of active cells in a mask."""
-    xs, ys = np.nonzero(np.asarray(mask, dtype=np.float64) > 0.5)
-    return [[int(x), int(y)] for x, y in zip(xs, ys)]
-
-
-def evaluate_mask_expression(
-    expression: str,
-    available_masks: dict[str, np.ndarray],
-    grid: HypnotoadGrid,
-    *,
-    include_guards: bool = False,
-    prefix: str = DEFAULT_PREFIX,
-) -> np.ndarray:
-    """Evaluate a safe boolean mask expression using ``&``, ``|``, ``^``, ``-``, ``~``, and parentheses."""
-    tree = ast.parse(expression, mode="eval")
-    domain_mask = domain_cell_mask(grid)
-
-    def _lookup(ident: str) -> np.ndarray:
-        if ident in available_masks:
-            return np.asarray(available_masks[ident], dtype=np.float64) > 0.5
-        prefixed = f"{prefix}{ident}"
-        if prefixed in available_masks:
-            return np.asarray(available_masks[prefixed], dtype=np.float64) > 0.5
-        raise KeyError(
-            f"Unknown annotation '{ident}' in expression '{expression}'. "
-            f"Available: {sorted(available_masks.keys())}"
-        )
-
-    def _eval(node: ast.AST) -> np.ndarray:
-        if isinstance(node, ast.Expression):
-            return _eval(node.body)
-        if isinstance(node, ast.Name):
-            return _lookup(node.id)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
-            return ~_eval(node.operand)
-        if isinstance(node, ast.BinOp):
-            left = _eval(node.left)
-            right = _eval(node.right)
-            if isinstance(node.op, ast.BitAnd):
-                return left & right
-            if isinstance(node.op, ast.BitOr):
-                return left | right
-            if isinstance(node.op, ast.BitXor):
-                return left ^ right
-            if isinstance(node.op, ast.Sub):
-                return left & (~right)
-        raise ValueError(
-            f"Unsupported syntax in mask expression '{expression}'. "
-            "Use annotation names with &, |, ^, -, ~, and parentheses."
-        )
-
-    result = _eval(tree)
-    if not include_guards:
-        result = result & domain_mask
-    return result.astype(np.float64)
-
-
-def default_preset_entries(grid: HypnotoadGrid) -> list[dict[str, Any]]:
-    """Return the compact domain-only standard region preset entries for a grid's topology."""
+def default_preset_entries(grid: HypnotoadGrid) -> list[tuple[str, str, str, str]]:
+    """Return ``(name, radial, poloidal, description)`` tuples for the standard preset."""
     topology = grid.metadata["topology"]
-
-    entries: list[dict[str, Any]] = [
-        {
-            "name": "core",
-            "radial": "core",
-            "poloidal": "core",
-            "description": "Core bulk region",
-        },
-        {
-            "name": "sol",
-            "radial": "sol",
-            "poloidal": "sol",
-            "description": "SOL bulk region",
-        },
-        {
-            "name": "pfr",
-            "radial": "pfr",
-            "poloidal": "pfr",
-            "description": "PFR bulk region",
-        },
-        {
-            "name": "core_boundary",
-            "radial": "boundary_xlow",
-            "poloidal": "core",
-            "description": "Innermost core domain cells",
-        },
-        {
-            "name": "sol_boundary",
-            "radial": "boundary_xup",
-            "poloidal": "sol",
-            "description": "Outermost SOL domain cells",
-        },
-        {
-            "name": "pfr_boundary",
-            "radial": "boundary_xlow",
-            "poloidal": "pfr",
-            "description": "Innermost PFR domain cells",
-        },
-        {
-            "name": "targets",
-            "radial": "domain",
-            "poloidal": "targets",
-            "description": "All divertor target domain cells",
-        },
-    ]
-
     if "single-null" in topology:
-        target_names = ["inner_target", "outer_target"]
+        target_names = _SN_TARGETS
     elif "double-null" in topology:
-        target_names = [
-            "inner_lower_target",
-            "inner_upper_target",
-            "outer_upper_target",
-            "outer_lower_target",
-        ]
+        target_names = _DN_TARGETS
     else:
         raise ValueError(f"Unsupported topology for default preset: {topology}")
 
-    for tname in target_names:
-        entries.append(
-            {
-                "name": tname,
-                "radial": "domain",
-                "poloidal": tname,
-                "description": f"{tname.replace('_', ' ').capitalize()} domain cells",
-            }
+    targets = tuple(
+        (t, "domain", t, f"{t.replace('_', ' ').capitalize()} domain cells")
+        for t in target_names
+    )
+    return list(_COMMON_PRESET_HEAD + targets + _COMMON_PRESET_TAIL)
+
+
+def _validate_binary_mask(
+    mask: np.ndarray,
+    expected_shape: tuple[int, int],
+    var_name: str,
+) -> np.ndarray:
+    arr = np.asarray(mask)
+    if arr.shape != expected_shape:
+        raise ValueError(
+            f"Mask '{var_name}' has shape {arr.shape}, expected {expected_shape}."
         )
-
-    entries.extend(
-        [
-            {
-                "name": "omp",
-                "radial": "domain",
-                "poloidal": "outer_midplane",
-                "description": "Outer midplane straddling pair across radial domain",
-            },
-            {
-                "name": "imp",
-                "radial": "domain",
-                "poloidal": "inner_midplane",
-                "description": "Inner midplane straddling pair across radial domain",
-            },
-            {
-                "name": "omp_sep",
-                "radial": "separatrix",
-                "poloidal": "outer_midplane",
-                "description": "Outer midplane separatrix straddling 2x2 cells",
-            },
-        ]
-    )
-    return entries
+    if arr.dtype == bool:
+        return arr.astype(np.float64)
+    arr_f = np.asarray(arr, dtype=np.float64)
+    if not np.all(np.isfinite(arr_f)) or not np.all((arr_f == 0.0) | (arr_f == 1.0)):
+        raise ValueError(
+            f"Mask '{var_name}' must contain only binary 0/1 or boolean values."
+        )
+    return arr_f.copy()
 
 
-def _is_annotation_var(var) -> bool:
-    return (
-        ANNOTATION_ATTR in var.ncattrs()
-        and int(var.getncattr(ANNOTATION_ATTR)) == 1
-    )
-
-
-def list_annotations(
-    gridfilepath: str | Path,
+def check_write_safety(
+    grid: HypnotoadGrid,
+    var_name: str,
     *,
-    include_legacy: bool = False,
-) -> list[AnnotationInfo]:
-    """List annotations stored in a NetCDF grid file."""
-    grid = HypnotoadGrid(str(gridfilepath))
+    overwrite: bool = False,
+    overwrite_non_annotation: bool = False,
+) -> None:
+    """Validate that writing ``var_name`` will not silently overwrite existing data."""
+    if var_name in grid.keys():
+        is_ann = is_annotation_attrs(grid._attrs.get(var_name, {}))
+        if not is_ann and not overwrite_non_annotation:
+            raise ValueError(
+                f"Refusing to overwrite non-annotation grid variable '{var_name}'. "
+                "Pass overwrite_non_annotation=True to replace it."
+            )
+        if not overwrite:
+            raise FileExistsError(
+                f"Annotation '{var_name}' already exists on this grid. "
+                "Pass overwrite=True to replace it."
+            )
+
+    vol_name = volume_var_name(var_name)
+    if vol_name in grid.keys():
+        if not is_annotation_vol_attrs(grid._attrs.get(vol_name, {})):
+            raise ValueError(
+                f"Refusing to overwrite non-annotation grid variable '{vol_name}'."
+            )
+
+
+def _info_for_var(
+    grid: HypnotoadGrid,
+    var_name: str,
+    dom_mask: np.ndarray,
+    dv: np.ndarray,
+) -> AnnotationInfo:
+    arr = np.asarray(grid[var_name], dtype=np.float64)
+    active = arr > 0.5
+    attrs = grid._attrs.get(var_name, {})
+    vol_name = volume_var_name(var_name)
+    if vol_name in grid.keys() and is_annotation_vol_attrs(grid._attrs.get(vol_name, {})):
+        volume = float(np.asarray(grid[vol_name]))
+    else:
+        volume = float(np.sum(dv[active & dom_mask]))
+    return AnnotationInfo(
+        name=var_name,
+        cell_count=int(np.count_nonzero(active)),
+        domain_cell_count=int(np.count_nonzero(active & dom_mask)),
+        volume=volume,
+        description=str(attrs.get("description", "")),
+    )
+
+
+def list_annotations(grid: HypnotoadGrid) -> list[AnnotationInfo]:
+    """List annotations present on an in-memory ``HypnotoadGrid``."""
     dom_mask = domain_cell_mask(grid)
-    results: list[AnnotationInfo] = []
-
-    with ncDataset(str(gridfilepath), "r") as ds:
-        for name, var in ds.variables.items():
-            is_ann = _is_annotation_var(var)
-            is_legacy = False
-            if not is_ann:
-                if not include_legacy:
-                    continue
-                if name != "is_pump" and not name.endswith("_src"):
-                    continue
-                if len(var.shape) != 2:
-                    continue
-                is_legacy = True
-
-            arr = np.asarray(var[:], dtype=np.float64)
-            active = arr > 0.5
-            cell_count = int(np.count_nonzero(active))
-            dom_count = int(np.count_nonzero(active & dom_mask))
-
-            vol_var = (
-                str(var.getncattr("volume_var"))
-                if "volume_var" in var.ncattrs()
-                else None
-            )
-            if vol_var and vol_var in ds.variables:
-                volume = float(ds.variables[vol_var][...])
-            else:
-                volume = compute_mask_volume(grid, arr)
-
-            source = (
-                str(var.getncattr("source"))
-                if "source" in var.ncattrs()
-                else ("legacy" if is_legacy else "")
-            )
-            description = (
-                str(var.getncattr("description"))
-                if "description" in var.ncattrs()
-                else ""
-            )
-            recipe = None
-            if "recipe_json" in var.ncattrs():
-                try:
-                    recipe = json.loads(str(var.getncattr("recipe_json")))
-                except json.JSONDecodeError:
-                    recipe = None
-
-            results.append(
-                AnnotationInfo(
-                    name=name,
-                    cell_count=cell_count,
-                    domain_cell_count=dom_count,
-                    volume=volume,
-                    source=source,
-                    description=description,
-                    volume_var=vol_var,
-                    recipe=recipe,
-                    is_legacy=is_legacy,
-                )
-            )
-
-    return results
+    dv = compute_cell_volumes(grid)
+    return [
+        _info_for_var(grid, name, dom_mask, dv)
+        for name in grid.keys()
+        if is_annotation_attrs(grid._attrs.get(name, {}))
+    ]
 
 
-def load_annotation_masks(
-    gridfilepath: str | Path,
+def annotation_masks(grid: HypnotoadGrid) -> dict[str, np.ndarray]:
+    """Return ``{name: float64 mask}`` for all annotations on a ``HypnotoadGrid``."""
+    return {
+        name: np.asarray(grid[name], dtype=np.float64).copy()
+        for name in grid.keys()
+        if is_annotation_attrs(grid._attrs.get(name, {}))
+    }
+
+
+def set_annotation(
+    grid: HypnotoadGrid,
+    name: str,
+    mask: np.ndarray,
     *,
-    include_legacy: bool = False,
-) -> dict[str, np.ndarray]:
-    """Load all annotation masks from a grid file into a {name: float64 array} dict."""
-    infos = list_annotations(gridfilepath, include_legacy=include_legacy)
-    masks: dict[str, np.ndarray] = {}
-    with ncDataset(str(gridfilepath), "r") as ds:
-        for info in infos:
-            masks[info.name] = np.asarray(ds.variables[info.name][:], dtype=np.float64)
-    return masks
+    exact_name: bool = False,
+    overwrite: bool = False,
+    overwrite_non_annotation: bool = False,
+    description: str = "",
+) -> AnnotationInfo:
+    """Set an annotation mask and its companion scalar volume on ``grid`` in memory."""
+    var_name = resolve_annotation_name(name, exact_name=exact_name)
+    check_write_safety(
+        grid,
+        var_name,
+        overwrite=overwrite,
+        overwrite_non_annotation=overwrite_non_annotation,
+    )
+
+    m = grid.metadata
+    expected_shape = (int(m["nxg"]), int(m["nyg"]))
+    arr = _validate_binary_mask(mask, expected_shape, var_name)
+    dom_mask = domain_cell_mask(grid)
+    dv = compute_cell_volumes(grid)
+    vol = float(np.sum(dv[(arr > 0.5) & dom_mask]))
+
+    mask_attrs: dict[str, Any] = {
+        "bout_type": "Field2D",
+        ANNOTATION_ATTR: 1,
+    }
+    if description:
+        mask_attrs["description"] = str(description)
+
+    vol_name = volume_var_name(var_name)
+    vol_attrs: dict[str, Any] = {
+        "units": "m^3",
+        ANNOTATION_VOL_ATTR: 1,
+    }
+
+    grid._data[var_name] = arr
+    grid._attrs[var_name] = mask_attrs
+    grid._data[vol_name] = np.float64(vol)
+    grid._attrs[vol_name] = vol_attrs
+    grid._annotation_writes.add(var_name)
+    grid._annotation_removals.discard(var_name)
+    grid._annotation_removals.discard(vol_name)
+
+    return _info_for_var(grid, var_name, dom_mask, dv)
+
+
+def remove_annotation(
+    grid: HypnotoadGrid,
+    name: str,
+    *,
+    exact_name: bool = False,
+) -> str:
+    """Remove an annotation mask and its verified companion volume from ``grid``."""
+    if name in grid.keys() and is_annotation_attrs(grid._attrs.get(name, {})):
+        var_name = name
+    else:
+        candidate = resolve_annotation_name(name, exact_name=exact_name)
+        if candidate not in grid.keys():
+            raise KeyError(f"Annotation '{name}' not found on grid.")
+        if not is_annotation_attrs(grid._attrs.get(candidate, {})):
+            raise ValueError(
+                f"Refusing to remove non-annotation grid variable '{candidate}'."
+            )
+        var_name = candidate
+
+    grid._data.pop(var_name, None)
+    grid._attrs.pop(var_name, None)
+    grid._annotation_writes.discard(var_name)
+    grid._annotation_removals.add(var_name)
+
+    vol_name = volume_var_name(var_name)
+    if vol_name in grid.keys() and is_annotation_vol_attrs(grid._attrs.get(vol_name, {})):
+        grid._data.pop(vol_name, None)
+        grid._attrs.pop(vol_name, None)
+        grid._annotation_removals.add(vol_name)
+
+    return var_name
+
+
+def init_default_annotations(
+    grid: HypnotoadGrid,
+    *,
+    overwrite: bool = False,
+) -> list[AnnotationInfo]:
+    """Populate the compact domain-only standard region preset on ``grid`` in memory."""
+    written: list[AnnotationInfo] = []
+    for name, radial, poloidal, description in default_preset_entries(grid):
+        mask = selector_mask(grid, radial, poloidal, include_guards=False)
+        written.append(
+            set_annotation(
+                grid,
+                name,
+                mask,
+                exact_name=False,
+                overwrite=overwrite,
+                description=description,
+            )
+        )
+    return written
 
 
 def _copy_var(src_var, dst_ds: ncDataset, name: str) -> None:
-    fill_value = (
-        src_var.getncattr("_FillValue")
-        if "_FillValue" in src_var.ncattrs()
-        else None
-    )
+    src_var.set_auto_maskandscale(False)
+    ncattrs = src_var.ncattrs()
+    fill_value = src_var.getncattr("_FillValue") if "_FillValue" in ncattrs else None
+
+    create_kwargs: dict[str, Any] = {"fill_value": fill_value}
+    if dst_ds.data_model.startswith("NETCDF4"):
+        filters = src_var.filters()
+        if filters:
+            for key in ("zlib", "complevel", "shuffle", "fletcher32"):
+                if key in filters and filters[key] is not None:
+                    create_kwargs[key] = filters[key]
+        chunking = src_var.chunking()
+        if isinstance(chunking, (list, tuple)):
+            create_kwargs["chunksizes"] = tuple(chunking)
+
     dst_var = dst_ds.createVariable(
         name,
         src_var.datatype,
         src_var.dimensions,
-        fill_value=fill_value,
+        **create_kwargs,
     )
-    for attr in src_var.ncattrs():
+    dst_var.set_auto_maskandscale(False)
+    for attr in ncattrs:
         if attr == "_FillValue":
             continue
         dst_var.setncattr(attr, src_var.getncattr(attr))
     dst_var[...] = src_var[...]
 
 
-def _atomic_rewrite_grid(
-    src_path: Path,
-    dst_path: Path,
+def _copy_group(src_grp, dst_grp, skip_vars: set[str]) -> None:
+    for attr in src_grp.ncattrs():
+        dst_grp.setncattr(attr, src_grp.getncattr(attr))
+    for dim_name, dim in src_grp.dimensions.items():
+        dst_grp.createDimension(dim_name, None if dim.isunlimited() else len(dim))
+    for name, var in src_grp.variables.items():
+        if name in skip_vars:
+            continue
+        _copy_var(var, dst_grp, name)
+    for grp_name, sub_src in src_grp.groups.items():
+        sub_dst = dst_grp.createGroup(grp_name)
+        _copy_group(sub_src, sub_dst, set())
+
+
+def save_grid_annotations(
+    grid: HypnotoadGrid,
+    output: str | Path | None = None,
     *,
-    writes: dict[str, tuple[np.ndarray, float, dict[str, Any]]] | None = None,
-    removals: set[str] | None = None,
-) -> None:
-    """Atomically write updated/removed annotation variables to a NetCDF grid."""
-    writes = writes or {}
-    removals = set(removals or ())
+    overwrite: bool = False,
+) -> Path:
+    """Atomically write ``grid``'s annotations to ``output`` (or in place)."""
+    if not getattr(grid, "filepath", None):
+        raise ValueError(
+            "Cannot save a HypnotoadGrid without a source filepath (for example after remove_guards())."
+        )
+    src_path = Path(grid.filepath)
+    dst_path = Path(output) if output is not None else src_path
+
+    if dst_path.resolve() != src_path.resolve() and dst_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"Output file '{dst_path}' already exists. Pass overwrite=True to replace it."
+        )
+
+    expected_shape = (int(grid.metadata["nxg"]), int(grid.metadata["nyg"]))
+    writes: dict[str, tuple[np.ndarray, dict[str, Any], float, dict[str, Any]]] = {}
+    for name in grid.keys():
+        attrs = grid._attrs.get(name, {})
+        if not is_annotation_attrs(attrs):
+            continue
+        if name not in grid._annotation_writes:
+            continue
+        vol_name = volume_var_name(name)
+        vol_val = float(np.asarray(grid[vol_name])) if vol_name in grid.keys() else compute_mask_volume(grid, grid[name])
+        vol_attrs = dict(grid._attrs.get(vol_name, {"units": "m^3", ANNOTATION_VOL_ATTR: 1}))
+        writes[name] = (
+            np.asarray(grid[name], dtype=np.float64),
+            dict(attrs),
+            vol_val,
+            vol_attrs,
+        )
+
+    removals = set(grid._annotation_removals)
+    skip_vars = set(removals)
+    for vname in writes:
+        skip_vars.add(vname)
+        skip_vars.add(volume_var_name(vname))
 
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(
@@ -499,41 +433,31 @@ def _atomic_rewrite_grid(
 
     try:
         with ncDataset(str(src_path), "r") as src:
-            xy_dims = src.variables["Rxy"].dimensions
-            data_model = src.data_model
+            src.set_auto_maskandscale(False)
+            rz_ref = "Rxy" if "Rxy" in src.variables else "R"
+            xy_dims = src.variables[rz_ref].dimensions
+            if src.variables[rz_ref].shape != expected_shape:
+                raise ValueError(
+                    f"Grid shape {expected_shape} does not match source NetCDF shape {src.variables[rz_ref].shape}."
+                )
 
-            skip_vars = set(removals)
-            for vname in writes:
-                skip_vars.add(vname)
-                skip_vars.add(volume_var_name(vname))
+            with ncDataset(str(tmp_path), "w", format=src.data_model) as dst:
+                dst.set_auto_maskandscale(False)
+                _copy_group(src, dst, skip_vars)
 
-            with ncDataset(str(tmp_path), "w", format=data_model) as dst:
-                for attr in src.ncattrs():
-                    dst.setncattr(attr, src.getncattr(attr))
-
-                for dim_name, dim in src.dimensions.items():
-                    dst.createDimension(
-                        dim_name, None if dim.isunlimited() else len(dim)
-                    )
-
-                for name, var in src.variables.items():
-                    if name in skip_vars:
-                        continue
-                    _copy_var(var, dst, name)
-
-                for vname, (mask_arr, vol_val, attrs) in writes.items():
+                for vname, (mask_arr, mask_attrs, vol_val, vol_attrs) in writes.items():
                     mask_var = dst.createVariable(vname, "f8", xy_dims)
-                    mask_var[...] = np.asarray(mask_arr, dtype=np.float64)
-                    for attr_k, attr_v in attrs.items():
+                    mask_var.set_auto_maskandscale(False)
+                    mask_var[...] = mask_arr
+                    for attr_k, attr_v in mask_attrs.items():
                         mask_var.setncattr(attr_k, attr_v)
 
                     vvol = volume_var_name(vname)
                     vol_var = dst.createVariable(vvol, "f8", ())
-                    vol_var[...] = float(vol_val)
-                    vol_var.setncattr("units", "m^3")
-                    vol_var.setncattr(ANNOTATION_VOL_ATTR, 1)
-                    vol_var.setncattr("mask_var", vname)
-                    vol_var.setncattr("source", ANNOTATION_SOURCE)
+                    vol_var.set_auto_maskandscale(False)
+                    vol_var[...] = vol_val
+                    for attr_k, attr_v in vol_attrs.items():
+                        vol_var.setncattr(attr_k, attr_v)
 
         os.replace(str(tmp_path), str(dst_path))
     except Exception:
@@ -541,339 +465,7 @@ def _atomic_rewrite_grid(
             tmp_path.unlink()
         raise
 
-
-def _check_write_safety(
-    src_path: Path,
-    var_name: str,
-    *,
-    overwrite: bool,
-    exact_name: bool,
-) -> None:
-    """Block geometry overwrites and require overwrite=True for existing annotations."""
-    vol_name = volume_var_name(var_name)
-    with ncDataset(str(src_path), "r") as ds:
-        if var_name in ds.variables:
-            existing = ds.variables[var_name]
-            is_ann = _is_annotation_var(existing)
-            is_legacy_pump = exact_name and var_name == "is_pump"
-            if not is_ann and not is_legacy_pump:
-                raise ValueError(
-                    f"Refusing to overwrite non-annotation grid variable '{var_name}'."
-                )
-            if not overwrite:
-                raise FileExistsError(
-                    f"Annotation '{var_name}' already exists in '{src_path}'. "
-                    "Pass overwrite=True (or --overwrite) to replace it."
-                )
-        if vol_name in ds.variables:
-            existing_vol = ds.variables[vol_name]
-            is_ann_vol = (
-                ANNOTATION_VOL_ATTR in existing_vol.ncattrs()
-                and int(existing_vol.getncattr(ANNOTATION_VOL_ATTR)) == 1
-            )
-            if not is_ann_vol:
-                raise ValueError(
-                    f"Refusing to overwrite non-annotation grid variable '{vol_name}'."
-                )
-
-
-def write_annotations(
-    gridfilepath: str | Path,
-    entries: list[dict[str, Any]],
-    *,
-    output: str | Path | None = None,
-    overwrite: bool = False,
-) -> list[AnnotationInfo]:
-    """Write one or more annotation masks and companion scalar volumes atomically."""
-    src_path = Path(gridfilepath)
-    dst_path = Path(output) if output is not None else src_path
-    grid = HypnotoadGrid(str(src_path))
-    expected_shape = (int(grid.metadata["nxg"]), int(grid.metadata["nyg"]))
-
-    writes: dict[str, tuple[np.ndarray, float, dict[str, Any]]] = {}
-    for entry in entries:
-        exact_name = bool(entry.get("exact_name", False))
-        var_name = resolve_annotation_name(entry["name"], exact_name=exact_name)
-        _check_write_safety(
-            src_path, var_name, overwrite=overwrite, exact_name=exact_name
-        )
-
-        mask = np.asarray(entry["mask"], dtype=np.float64)
-        if mask.shape != expected_shape:
-            raise ValueError(
-                f"Mask '{var_name}' has shape {mask.shape}, expected {expected_shape}."
-            )
-        # Strictly binarise to 0.0 / 1.0
-        mask = np.where(mask > 0.5, 1.0, 0.0).astype(np.float64)
-
-        vol = compute_mask_volume(grid, mask)
-        attrs: dict[str, Any] = {
-            "bout_type": "Field2D",
-            ANNOTATION_ATTR: 1,
-            "source": str(entry.get("source", ANNOTATION_SOURCE)),
-            "volume_var": volume_var_name(var_name),
-            "description": str(entry.get("description", "")),
-        }
-        if entry.get("recipe") is not None:
-            attrs["recipe_json"] = json.dumps(entry["recipe"], sort_keys=True)
-
-        writes[var_name] = (mask, vol, attrs)
-
-    _atomic_rewrite_grid(src_path, dst_path, writes=writes)
-    written_names = set(writes.keys())
-    return [info for info in list_annotations(dst_path) if info.name in written_names]
-
-
-def set_annotation(
-    gridfilepath: str | Path,
-    name: str,
-    mask: np.ndarray,
-    *,
-    output: str | Path | None = None,
-    overwrite: bool = False,
-    exact_name: bool = False,
-    description: str = "",
-    recipe: dict[str, Any] | None = None,
-) -> AnnotationInfo:
-    """Write a single annotation mask and its scalar volume to a grid file."""
-    written = write_annotations(
-        gridfilepath,
-        [
-            {
-                "name": name,
-                "mask": mask,
-                "exact_name": exact_name,
-                "description": description,
-                "recipe": recipe,
-            }
-        ],
-        output=output,
-        overwrite=overwrite,
-    )
-    return written[0]
-
-
-def init_default_annotations(
-    gridfilepath: str | Path,
-    *,
-    output: str | Path | None = None,
-    overwrite: bool = False,
-) -> list[AnnotationInfo]:
-    """Write the compact domain-only standard region preset to a grid file."""
-    grid = HypnotoadGrid(str(gridfilepath))
-    entries = []
-    for preset in default_preset_entries(grid):
-        mask = build_mask_from_selector(
-            grid,
-            preset["radial"],
-            preset["poloidal"],
-            include_guards=False,
-        )
-        entries.append(
-            {
-                "name": preset["name"],
-                "mask": mask,
-                "exact_name": False,
-                "description": preset["description"],
-                "recipe": {
-                    "type": "selector",
-                    "radial": preset["radial"],
-                    "poloidal": preset["poloidal"],
-                },
-            }
-        )
-    return write_annotations(
-        gridfilepath, entries, output=output, overwrite=overwrite
-    )
-
-
-def remove_annotation(
-    gridfilepath: str | Path,
-    name: str,
-    *,
-    output: str | Path | None = None,
-    exact_name: bool = False,
-) -> str:
-    """Remove an annotation mask and its companion scalar volume atomically."""
-    src_path = Path(gridfilepath)
-    dst_path = Path(output) if output is not None else src_path
-
-    with ncDataset(str(src_path), "r") as ds:
-        if name in ds.variables and _is_annotation_var(ds.variables[name]):
-            var_name = name
-        else:
-            candidate = resolve_annotation_name(name, exact_name=exact_name)
-            if candidate not in ds.variables:
-                raise KeyError(f"Annotation '{name}' not found in '{src_path}'.")
-            if not _is_annotation_var(ds.variables[candidate]):
-                raise ValueError(
-                    f"Refusing to remove non-annotation grid variable '{candidate}'."
-                )
-            var_name = candidate
-
-        var = ds.variables[var_name]
-        removals = {var_name}
-        if "volume_var" in var.ncattrs():
-            vvol = str(var.getncattr("volume_var"))
-            if vvol in ds.variables:
-                removals.add(vvol)
-        else:
-            vvol = volume_var_name(var_name)
-            if (
-                vvol in ds.variables
-                and ANNOTATION_VOL_ATTR in ds.variables[vvol].ncattrs()
-            ):
-                removals.add(vvol)
-
-    _atomic_rewrite_grid(src_path, dst_path, removals=removals)
-    return var_name
-
-
-def export_annotations_spec(
-    gridfilepath: str | Path,
-    spec_path: str | Path | None = None,
-) -> dict[str, Any]:
-    """Export all grid annotations to a portable JSON specification dictionary."""
-    grid_path = Path(gridfilepath)
-    grid = HypnotoadGrid(str(grid_path))
-    infos = list_annotations(grid_path)
-    masks = load_annotation_masks(grid_path)
-
-    ann_specs: list[dict[str, Any]] = []
-    for info in infos:
-        if info.recipe is not None and info.recipe.get("type") in (
-            "selector",
-            "indices",
-            "expression",
-        ):
-            spec_body = dict(info.recipe)
-        else:
-            spec_body = {
-                "type": "cells",
-                "cells": mask_to_cells(masks[info.name]),
-            }
-
-        ann_specs.append(
-            {
-                "name": info.name,
-                "exact_name": True,
-                "description": info.description,
-                "spec": spec_body,
-            }
-        )
-
-    payload: dict[str, Any] = {
-        "schema_version": SPEC_SCHEMA_VERSION,
-        "source_grid": grid_path.name,
-        "topology": grid.metadata["topology"],
-        "grid_shape": [int(grid.metadata["nxg"]), int(grid.metadata["nyg"])],
-        "annotations": ann_specs,
-    }
-
-    if spec_path is not None:
-        out_path = Path(spec_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    return payload
-
-
-def apply_annotations_spec(
-    gridfilepath: str | Path,
-    spec_or_path: str | Path | dict[str, Any],
-    *,
-    output: str | Path | None = None,
-    overwrite: bool = False,
-) -> list[AnnotationInfo]:
-    """Apply a JSON annotation specification onto a target grid file."""
-    if isinstance(spec_or_path, dict):
-        payload = spec_or_path
-    else:
-        payload = json.loads(Path(spec_or_path).read_text(encoding="utf-8"))
-
-    version = int(payload.get("schema_version", 1))
-    if version != SPEC_SCHEMA_VERSION:
-        raise ValueError(
-            f"Unsupported annotation spec schema_version={version}; expected {SPEC_SCHEMA_VERSION}."
-        )
-
-    src_path = Path(gridfilepath)
-    grid = HypnotoadGrid(str(src_path))
-    available = load_annotation_masks(src_path)
-    entries: list[dict[str, Any]] = []
-
-    if payload.get("preset") == "default":
-        for preset in default_preset_entries(grid):
-            mask = build_mask_from_selector(
-                grid,
-                preset["radial"],
-                preset["poloidal"],
-                include_guards=False,
-            )
-            full_name = resolve_annotation_name(preset["name"], exact_name=False)
-            available[full_name] = mask
-            entries.append(
-                {
-                    "name": preset["name"],
-                    "mask": mask,
-                    "exact_name": False,
-                    "description": preset["description"],
-                    "recipe": {
-                        "type": "selector",
-                        "radial": preset["radial"],
-                        "poloidal": preset["poloidal"],
-                    },
-                }
-            )
-
-    for item in payload.get("annotations", []):
-        exact_name = bool(item.get("exact_name", False))
-        full_name = resolve_annotation_name(item["name"], exact_name=exact_name)
-        desc = str(item.get("description", ""))
-        spec = item["spec"]
-        spec_type = spec["type"]
-
-        if spec_type == "selector":
-            mask = build_mask_from_selector(
-                grid,
-                spec["radial"],
-                spec["poloidal"],
-                include_guards=spec.get("include_guards"),
-            )
-        elif spec_type == "cells":
-            mask = build_mask_from_cells(
-                grid,
-                spec["cells"],
-                include_guards=bool(spec.get("include_guards", True)),
-            )
-        elif spec_type == "indices":
-            mask = build_mask_from_indices(
-                grid,
-                spec["x"],
-                spec["y"],
-                include_guards=bool(spec.get("include_guards", False)),
-            )
-        elif spec_type == "expression":
-            mask = evaluate_mask_expression(
-                spec["expression"],
-                available,
-                grid,
-                include_guards=bool(spec.get("include_guards", False)),
-            )
-        else:
-            raise ValueError(f"Unsupported spec type '{spec_type}' for '{full_name}'.")
-
-        available[full_name] = mask
-        entries.append(
-            {
-                "name": full_name,
-                "mask": mask,
-                "exact_name": True,
-                "description": desc,
-                "recipe": spec,
-            }
-        )
-
-    return write_annotations(
-        src_path, entries, output=output, overwrite=overwrite
-    )
+    grid.filepath = str(dst_path)
+    grid._annotation_writes.clear()
+    grid._annotation_removals.clear()
+    return dst_path

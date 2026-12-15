@@ -452,6 +452,8 @@ class HypnotoadGrid:
         self.filepath = str(gridfilepath)
         self._data = dict()
         self._attrs = dict()
+        self._annotation_writes = set()
+        self._annotation_removals = set()
         with ncDataset(gridfilepath, "r") as ds:
             for name, var in ds.variables.items():
                 self._data[name] = var[:]
@@ -505,6 +507,8 @@ class HypnotoadGrid:
         new._attrs = {
             k: v.copy() for k, v in getattr(self, "_attrs", {}).items()
         }
+        new._annotation_writes = set(getattr(self, "_annotation_writes", ()))
+        new._annotation_removals = set(getattr(self, "_annotation_removals", ()))
 
         return new
 
@@ -633,7 +637,7 @@ class HypnotoadGrid:
         for key in new.keys():
             item = new[key]
 
-            if isinstance(item, np.ma.core.MaskedArray):
+            if isinstance(item, np.ndarray):
                 if item.shape != ():
                     # If 2D array, remove radial and poloidal guards
                     if len(item.shape) == 2:
@@ -670,8 +674,76 @@ class HypnotoadGrid:
         new.metadata["ixseps1g"] = new.metadata["ixseps1"] - 2
         new.metadata["ixseps2g"] = new.metadata["ixseps2"] - 2
         new.metadata["nxg"] = new.metadata["nx"] - 4
+        new.filepath = None
 
         return new
+
+    @property
+    def cell_volumes(self):
+        """2D axisymmetric cell volumes ``dx * dy * 2*pi * J`` in m^3."""
+        from .annotations import compute_cell_volumes
+
+        return compute_cell_volumes(self)
+
+    @property
+    def domain_mask(self):
+        """Boolean ``(nxg, nyg)`` mask that is True on interior domain cells."""
+        from .annotations import domain_cell_mask
+
+        return domain_cell_mask(self)
+
+    def list_annotations(self):
+        """List annotations stored on this grid."""
+        from .annotations import list_annotations
+
+        return list_annotations(self)
+
+    def annotation_masks(self):
+        """Return ``{name: float64 mask}`` for all annotations on this grid."""
+        from .annotations import annotation_masks
+
+        return annotation_masks(self)
+
+    def set_annotation(
+        self,
+        name,
+        mask,
+        *,
+        exact_name=False,
+        overwrite=False,
+        overwrite_non_annotation=False,
+        description="",
+    ):
+        """Set a binary annotation mask and its companion scalar volume in memory."""
+        from .annotations import set_annotation
+
+        return set_annotation(
+            self,
+            name,
+            mask,
+            exact_name=exact_name,
+            overwrite=overwrite,
+            overwrite_non_annotation=overwrite_non_annotation,
+            description=description,
+        )
+
+    def remove_annotation(self, name, *, exact_name=False):
+        """Remove an annotation mask and its companion scalar volume in memory."""
+        from .annotations import remove_annotation
+
+        return remove_annotation(self, name, exact_name=exact_name)
+
+    def init_default_annotations(self, *, overwrite=False):
+        """Populate the compact domain-only standard region preset in memory."""
+        from .annotations import init_default_annotations
+
+        return init_default_annotations(self, overwrite=overwrite)
+
+    def save(self, output=None, *, overwrite=False):
+        """Atomically save annotations on this grid to disk."""
+        from .annotations import save_grid_annotations
+
+        return save_grid_annotations(self, output=output, overwrite=overwrite)
 
     def num_processors(self, nxpe, max_procs, verbose=False):
         """

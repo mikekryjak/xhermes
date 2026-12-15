@@ -15,7 +15,5 @@ xHermes documentation
    :name: grid-annotations
 
    grid_annotations/overview
-   grid_annotations/cli
    grid_annotations/picker
-   grid_annotations/specs
    grid_annotations/api

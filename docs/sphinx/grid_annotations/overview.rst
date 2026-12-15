@@ -2,56 +2,55 @@
 Grid annotations overview
 ==========================
 
-xHermes provides a workflow for creating, inspecting, plotting, and transferring
-2D region masks stored directly inside Hypnotoad NetCDF grid files.
+xHermes supports creating, inspecting, plotting, and saving 2D binary region
+masks directly on :class:`~xhermes.load.HypnotoadGrid` objects and persisting
+them into Hypnotoad NetCDF grid files.
 
 Grid annotations let you define named spatial masks once on a grid—such as bulk
-transport zones (core, SOL, PFR), boundary strips, divertor targets, pumping
-surfaces (``is_pump``), gas puffs, or midplane diagnostic probes—and reference
-them directly in Hermes-3 / BOUT++ input files alongside their precomputed
-cell volumes.
+transport zones (core, SOL, PFR), boundary strips, divertor targets, gas puffs,
+or midplane diagnostic probes—and reference them directly in Hermes-3 / BOUT++
+input files alongside their precomputed domain cell volumes.
 
 Quickstart
 ----------
 
-Using the ``xhermes-grid`` CLI:
-
-.. code-block:: bash
-
-   # 1. Populate the standard region preset on a grid copy
-   xhermes-grid init my_grid.nc -o my_grid_annotated.nc
-
-   # 2. Add a custom puff region by (x, y) indices
-   xhermes-grid set my_grid_annotated.nc puff1 --x 37 --y 100:106 \
-       --description "Outer wall gas puff"
-
-   # 3. Inspect and plot annotations
-   xhermes-grid list my_grid_annotated.nc
-   xhermes-grid plot my_grid_annotated.nc region_puff1 region_omp_sep --no-show --save regions.png
-
-Or equivalently from Python:
+All annotation methods operate on an in-memory
+:class:`~xhermes.load.HypnotoadGrid` with zero redundant disk I/O, and
+:meth:`~xhermes.load.HypnotoadGrid.save` writes changes atomically when ready:
 
 .. code-block:: python
 
+   import numpy as np
    import xhermes
 
-   # Write standard region masks and companion volumes
-   xhermes.init_default_annotations("my_grid.nc", output="my_grid_annotated.nc")
+   grid = xhermes.HypnotoadGrid("my_grid.nc")
 
-   # Inspect stored annotations
-   for info in xhermes.list_annotations("my_grid_annotated.nc"):
+   # 1. Populate the domain-only standard region preset in memory
+   grid.init_default_annotations()
+
+   # 2. Add a custom puff region using NumPy indexing or selector_mask
+   puff = np.zeros(grid.domain_mask.shape, dtype=bool)
+   puff[37, 100:106] = True
+   grid.set_annotation("puff1", puff, description="Outer wall gas puff")
+
+   # 3. Combine masks with standard NumPy boolean operations
+   wall = (grid["region_sol_boundary"] > 0.5) & ~(grid["region_targets"] > 0.5)
+   grid.set_annotation("wall_no_targets", wall)
+
+   # 4. Inspect and plot side-by-side logical and poloidal views
+   for info in grid.list_annotations():
        print(info.name, info.cell_count, info.volume)
+   xhermes.plot_annotations(grid, names=["puff1", "omp_sep"])
 
-   # Plot side-by-side logical and poloidal views
-   xhermes.plot_annotations("my_grid_annotated.nc", names=["region_core", "region_omp_sep"])
+   # 5. Save atomically to a new grid copy (or omit output to update in place)
+   grid.save("my_grid_annotated.nc")
 
 Using annotations in Hermes-3
 -----------------------------
 
-Because annotations are written as standard ``Field2D`` variables (``0.0`` or
+Because annotations are stored as standard ``Field2D`` variables (``0.0`` or
 ``1.0``) with companion scalar volumes ``<name>_vol`` (in :math:`\text{m}^3`),
-they can be referenced directly in ``BOUT.inp`` expressions—for example, for
-piecewise-constant anomalous transport or volume-normalised volumetric sources:
+they can be referenced directly in ``BOUT.inp`` expressions:
 
 .. code-block:: ini
 
@@ -70,50 +69,39 @@ Naming conventions
 
 - Valid annotation names must match ``^[A-Za-z_][A-Za-z0-9_]*$``.
 - By default, xHermes prepends the ``region_`` prefix unless the name already
-  starts with ``region_`` (so ``puff1`` is stored as ``region_puff1``).
-- Pass ``--exact-name`` (CLI) or ``exact_name=True`` (Python) to write an exact
-  variable name without adding the prefix—useful for legacy Hermes-3 names such
-  as ``is_pump``.
+  starts with ``region_`` (so ``"puff1"`` is stored as ``"region_puff1"``).
+- Pass ``exact_name=True`` to store an exact variable name without adding the
+  prefix (for example ``"is_pump"``).
 
-Mask variables
-~~~~~~~~~~~~~~
+Mask and volume variables
+~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Each annotation mask is stored as a 2D ``float64`` NetCDF variable matching the
-dimensions of ``Rxy`` (``(nxg, nyg)``), strictly binarised to ``0.0`` and
-``1.0``, with the following NetCDF attributes:
+dimensions of ``Rxy`` (``(nxg, nyg)``), strictly validated to contain only
+binary ``0.0`` / ``1.0`` (or boolean) values:
 
 .. list-table::
    :header-rows: 1
-   :widths: 22 18 60
+   :widths: 24 20 56
 
-   * - Attribute
-     - Example
+   * - Variable / attribute
+     - Value
      - Meaning
-   * - ``bout_type``
+   * - ``<name>``: ``bout_type``
      - ``"Field2D"``
      - Marks the variable as a 2D BOUT++ field.
-   * - ``grid_annotation``
+   * - ``<name>``: ``grid_annotation``
      - ``1``
      - Identifies the variable as an xHermes grid annotation mask.
-   * - ``source``
-     - ``"xhermes"``
-     - Provenance tag for tools that wrote the annotation.
-   * - ``volume_var``
-     - ``"region_puff1_vol"``
-     - Name of the companion scalar volume variable.
-   * - ``description``
-     - ``"Outer wall gas puff"``
-     - Optional human-readable description.
-   * - ``recipe_json``
-     - JSON string
-     - Optional provenance recipe (``selector``, ``indices``, ``expression``, or ``cells``) used by ``export`` / ``apply``.
-
-Companion volume variables
-~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Every annotation ``<name>`` is paired with a scalar ``float64`` variable
-``<name>_vol`` carrying attributes ``units="m^3"``, ``grid_annotation_vol=1``,
-``mask_var="<name>"``, and ``source="xhermes"``.
+   * - ``<name>``: ``description``
+     - string (optional)
+     - Human-readable description (omitted when empty).
+   * - ``<name>_vol``: ``grid_annotation_vol``
+     - ``1``
+     - Marks the companion scalar volume variable.
+   * - ``<name>_vol``: ``units``
+     - ``"m^3"``
+     - Units of the companion scalar volume.
 
 Cell volumes are computed assuming toroidal axisymmetry:
 
@@ -121,60 +109,49 @@ Cell volumes are computed assuming toroidal axisymmetry:
 
    dV = dx \, dy \, (2\pi) \, J
 
-and summed **only over interior domain cells** (excluding X and Y guard cells),
-even if a custom mask activates guard cells.
-
-Legacy variables
-~~~~~~~~~~~~~~~~
-
-Existing grids sometimes contain unannotated 2D masks such as ``is_pump`` or
-``*_src``. These are hidden from :func:`~xhermes.annotations.list_annotations` and
-``xhermes-grid list`` by default, and can be included with ``include_legacy=True``
-or ``--all``. In mask expressions (``xhermes-grid set --expr``), legacy fields
-are automatically available to reference.
-
-A legacy ``is_pump`` variable can be migrated into a managed annotation in place
-by passing ``--exact-name --overwrite`` (or ``exact_name=True, overwrite=True``).
+(falling back to :math:`J = h_\theta / B_p` when ``J`` is absent) and summed
+**only over interior domain cells** (excluding X and Y guard cells), even if a
+custom mask activates guard cells.
 
 Write safety and atomicity
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-All write and remove operations rewrite the NetCDF file atomically via a
-temporary file in the target directory followed by ``os.replace``. The rewrite
-preserves the source NetCDF data model, dimensions, global/variable attributes,
-and variable-length string variables (such as ``hypnotoad_inputs``).
+:meth:`~xhermes.load.HypnotoadGrid.save` rewrites the NetCDF file atomically via
+a temporary file in the target directory followed by ``os.replace``. The copy
+preserves the NetCDF data model, dimensions, NetCDF4 compression/chunking
+filters, groups, global/variable attributes, and variable-length string
+variables (such as ``hypnotoad_inputs``).
 
 To protect grid files from accidental corruption:
 
-- Writing or removing a non-annotation grid variable (for example ``Rxy``,
-  ``Zxy``, ``dx``, ``dy``, ``J``) is always refused—even when ``exact_name=True``
-  and ``overwrite=True`` are set (the sole exception is migrating an existing
-  ``is_pump`` variable).
-- Replacing an existing annotation requires ``overwrite=True`` (Python) or
-  ``--overwrite`` (CLI).
-- Removing an annotation automatically removes its companion ``<name>_vol``
-  scalar as well.
+- Passing non-binary or ``NaN`` arrays to
+  :meth:`~xhermes.load.HypnotoadGrid.set_annotation` raises ``ValueError``.
+- Overwriting a non-annotation grid variable (for example ``Rxy``, ``dx``, or
+  an existing unannotated mask) is refused unless ``overwrite=True`` and
+  ``overwrite_non_annotation=True`` are both passed explicitly.
+- Replacing an existing annotation requires ``overwrite=True``.
+- Saving to a different existing file path ``grid.save("other.nc")`` refuses to
+  overwrite it unless ``overwrite=True`` is passed.
+- Removing an annotation deletes ``<name>_vol`` only when it carries
+  ``grid_annotation_vol=1``.
 
-Standard region preset (``init``)
----------------------------------
+Standard region preset
+----------------------
 
-:func:`~xhermes.annotations.init_default_annotations` (and ``xhermes-grid init``) writes a
+:meth:`~xhermes.load.HypnotoadGrid.init_default_annotations` populates a
 compact, topology-aware set of **domain-only** standard annotations derived
-from xHermes selectors. All guard cells are zero in the default preset, and the
-bulk masks partition the interior domain cleanly with zero overlap or gap:
+from :func:`~xhermes.selectors.selector_mask`. All guard cells are zero in the
+default preset, and the bulk masks partition the interior domain cleanly with
+zero overlap or gap:
 
 .. code-block:: python
 
-   region_core + region_sol + region_pfr == domain_cell_mask(grid)
+   grid["region_core"] + grid["region_sol"] + grid["region_pfr"] == grid.domain_mask
 
-Users who need a custom mask that includes guard cells can still write one
-freely—by passing a mask array containing guard cells directly to
-:func:`~xhermes.annotations.set_annotation`, using a ``*_guards`` selector,
-passing ``--guards`` to ``xhermes-grid set`` or ``xhermes-grid pick``, or
-passing ``include_guards=True`` to the mask builder functions.
-
-Preset regions
-~~~~~~~~~~~~~~
+Users who need a custom mask that includes guard cells can still build and
+write one freely—via NumPy indexing, :func:`~xhermes.selectors.selector_mask`
+with ``include_guards=True`` (or a ``*_guards`` selector), or
+:func:`~xhermes.picker.pick_annotation` with ``allow_guards=True``.
 
 .. list-table::
    :header-rows: 1
@@ -235,7 +212,7 @@ Preset regions
 
 .. note::
 
-   The grid annotation feature also introduces the ``outer_midplane`` and
-   ``inner_midplane`` poloidal selectors and the ``separatrix`` radial selector
-   (2-cell straddling slices around ``ixseps1g``) in :func:`~xhermes.selectors.selector_poloidal`
-   and :func:`~xhermes.selectors.selector_radial`.
+   This feature also adds the ``outer_midplane`` and ``inner_midplane``
+   poloidal selectors, the ``separatrix`` radial selector (2-cell straddling
+   slices around ``ixseps1g``), and :func:`~xhermes.selectors.selector_mask`
+   for building 2D boolean masks from any valid selector pair.

@@ -411,6 +411,50 @@ def selector_radial(ds, radial_region=None, return_available=False):
     )
 
 
+def _resolve_selector_pair(ds, radial_region, poloidal_region):
+    """Validate and resolve a (radial_region, poloidal_region) pair to 1D selections."""
+    m = ds.metadata
+
+    # Handle selecting guard cells if no guards present
+    if "guard" in radial_region and m["MXG"] == 0:
+        raise ValueError("Cannot select X guard cells if they don't exist! MXG is 0")
+    if "guard" in poloidal_region and m["MYG"] == 0:
+        raise ValueError("Cannot select Y guard cells if they don't exist! MYG is 0")
+
+    # When radial_region is just "boundary", automatically pick the side
+    if radial_region == "boundary" or radial_region == "boundary_guard":
+        if any([x in poloidal_region for x in ["sol", "divertor"]]):
+            x_side = "xup"
+        elif any([x in poloidal_region for x in ["core", "pfr"]]):
+            x_side = "xlow"
+        else:
+            raise ValueError(
+                f"Cannot automatically determine which boundary to select for poloidal region `{poloidal_region}`. "
+                "Please specify the radial region as either 'boundary_xlow', 'boundary_guard_xlow', 'boundary_xup', or 'boundary_guard_xup'."
+            )
+        radial_region = f"{radial_region}_{x_side}"
+
+    # Handle selecting wrong radial region side
+    if radial_region == "boundary_xlow" and any([
+        x in poloidal_region for x in ["sol", "divertor"]
+    ]):
+        raise ValueError(
+            f"Cannot select {poloidal_region} with {radial_region}: "
+            "SOL and divertor regions don't extend to the inner boundary."
+        )
+    if radial_region == "boundary_xup" and any([
+        x in poloidal_region for x in ["core", "pfr"]
+    ]):
+        raise ValueError(
+            f"Cannot select {poloidal_region} with {radial_region}: "
+            "Core and PFR regions don't extend to the outer boundary."
+        )
+
+    radial_selection = selector_radial(ds, radial_region)
+    poloidal_selection = selector_poloidal(ds, poloidal_region)
+    return radial_region, poloidal_region, radial_selection, poloidal_selection
+
+
 def selector_2d(ds, radial_region, poloidal_region):
     """
 
@@ -433,46 +477,9 @@ def selector_2d(ds, radial_region, poloidal_region):
         Tuple of slices defining the requested region within the dataset.
 
     """
-
-    m = ds.metadata
-
-    ## Handle selecting guard cells if no guards present
-    if "guard" in radial_region and m["MXG"] == 0:
-        raise ValueError("Cannot select X guard cells if they don't exist! MXG is 0")
-    if "guard" in poloidal_region and m["MYG"] == 0:
-        raise ValueError("Cannot select Y guard cells if they don't exist! MYG is 0")
-
-    ## When radial_region is just "boundary", automatically pick the side
-    if radial_region == "boundary" or radial_region == "boundary_guard":
-        if any([x in poloidal_region for x in ["sol", "divertor"]]):
-            x_side = "xup"
-        elif any([x in poloidal_region for x in ["core", "pfr"]]):
-            x_side = "xlow"
-        else:
-            raise ValueError(
-                f"Cannot automatically determine which boundary to select for poloidal region `{poloidal_region}`. "
-                "Please specify the radial region as either 'boundary_xlow', 'boundary_guard_xlow', 'boundary_xup', or 'boundary_guard_xup'."
-            )
-        radial_region = f"{radial_region}_{x_side}"
-
-    ## Handle selecting wrong radial region side
-    if radial_region == "boundary_xlow" and any([
-        x in poloidal_region for x in ["sol", "divertor"]
-    ]):
-        raise ValueError(
-            f"Cannot select {poloidal_region} with {radial_region}: "
-            "SOL and divertor regions don't extend to the inner boundary."
-        )
-    if radial_region == "boundary_xup" and any([
-        x in poloidal_region for x in ["core", "pfr"]
-    ]):
-        raise ValueError(
-            f"Cannot select {poloidal_region} with {radial_region}: "
-            "Core and PFR regions don't extend to the outer boundary."
-        )
-
-    radial_selection = selector_radial(ds, radial_region)
-    poloidal_selection = selector_poloidal(ds, poloidal_region)
+    _, _, radial_selection, poloidal_selection = _resolve_selector_pair(
+        ds, radial_region, poloidal_region
+    )
 
     if (
         isinstance(radial_selection, np.ndarray)
@@ -480,16 +487,64 @@ def selector_2d(ds, radial_region, poloidal_region):
         and radial_selection.size > 1
         and poloidal_selection.size > 1
     ):
-        message = (
+        raise ValueError(
             "Cannot combine radial and poloidal selections when both resolve to "
             "non-contiguous index arrays. This produces unsupported paired advanced "
-            "indexing rather than a 2D region. Use two-pass handling instead, for "
-            "example plot the X and Y selections separately or clear guards in two passes."
+            "indexing rather than a 2D region. Use selector_mask or two-pass handling "
+            "instead."
         )
-        print(message)
-        raise ValueError(message)
 
     return (radial_selection, poloidal_selection)
+
+
+def selector_mask(ds, radial_region, poloidal_region, *, include_guards=None):
+    """Return a 2D boolean (nxg, nyg) mask for a (radial, poloidal) region pair.
+
+    Unlike :func:`selector_2d`, this supports combining non-contiguous radial
+    and poloidal index arrays (for example ``xguards`` with ``pfr``).
+
+    Parameters
+    ----------
+    ds : HypnotoadGrid or xarray.Dataset
+        Grid or Hermes-3 dataset with topology metadata.
+    radial_region : str
+        Radial selector name accepted by :func:`selector_radial` (or
+        ``"boundary"`` / ``"boundary_guard"``).
+    poloidal_region : str
+        Poloidal selector name accepted by :func:`selector_poloidal`.
+    include_guards : bool, optional
+        If ``None`` (default), keep guard cells only when ``"guard"`` appears in
+        either resolved selector name. Set ``True`` or ``False`` to override.
+
+    Returns
+    -------
+    np.ndarray
+        Boolean array of shape ``(nxg, nyg)``.
+    """
+    m = ds.metadata
+    nx, ny = int(m["nxg"]), int(m["nyg"])
+    resolved_r, resolved_p, rad_sel, pol_sel = _resolve_selector_pair(
+        ds, radial_region, poloidal_region
+    )
+
+    x_bool = np.zeros(nx, dtype=bool)
+    x_bool[rad_sel] = True
+    y_bool = np.zeros(ny, dtype=bool)
+    y_bool[pol_sel] = True
+    mask = np.outer(x_bool, y_bool)
+
+    if include_guards is None:
+        keep_guards = ("guard" in resolved_r) or ("guard" in resolved_p)
+    else:
+        keep_guards = bool(include_guards)
+
+    if not keep_guards:
+        if int(m["MXG"]) > 0:
+            mask[selector_radial(ds, "xguards"), :] = False
+        if int(m["MYG"]) > 0:
+            mask[:, selector_poloidal(ds, "yguards")] = False
+
+    return mask
 
 
 def _select_region(ds, radial_region=None, poloidal_region=None, custom_selection=None):
